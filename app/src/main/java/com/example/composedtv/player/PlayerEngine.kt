@@ -419,12 +419,22 @@ class PlayerEngine(private val context: Context) {
                 }
                 val duration = exo.duration
                 val seekable = exo.isCurrentMediaItemSeekable()
+                // 关键护栏：SeekMap / Tracks 还没建好时绝不 seek。
+                // 尾部索引 MKV 一旦在索引建好前 seek，加载器会被打断、
+                // 重新从某个簇位置开流，而头部补丁只在 position=0 生效，
+                // 于是永远拿不到轨道信息 —— 表现就是「缓存几百 MB 也不起播」。
+                val indexReady = seekable && duration > 0L
                 if (round == 0 || round % 3 == 2) {
                     Log.w(
                         TAG,
                         "续播兜底: 第${round + 1}轮 pos=${pos}ms target=${targetMs}ms " +
-                            "duration=${duration}ms seekable=$seekable state=${exo.playbackState}"
+                            "duration=${duration}ms seekable=$seekable indexReady=$indexReady " +
+                            "state=${exo.playbackState}"
                     )
+                }
+                if (!indexReady) {
+                    // 索引未就绪：只等，不动播放位置
+                    return@repeat
                 }
                 // 前 8 轮每轮补一次，之后降频，避免 SeekMap 长期未就绪时反复打断缓冲。
                 if (round < 8 || round % 3 == 2) {
@@ -498,6 +508,11 @@ class PlayerEngine(private val context: Context) {
     /** 停滞看门狗阈值(秒)：仅对直播生效；点播不因「暂无数据」判失败。
      *  境外 CDN / 弱网首次握手可能 20~30s 才吐首字节，放宽到 30s 避免把可用直连误杀。 */
     private val STALL_FAIL_SEC = 30
+    /** 补丁型停滞的判定阈值(秒)：MKV 补丁生效后若迅速零数据，基本可断定是 seek 到 Cues 后假死，
+     *  不必等满 30s，尽早停用补丁重载，用户少等一半以上。 */
+    private val PATCH_STALL_FAIL_SEC = 45
+    /** 本轮是否已做过「禁用补丁重载」；每轮只做一次，防止极端情况下反复重载 */
+    private var patchBypassTried = false
     /** 本轮起播出现的明确错误（onPlayerError 的错误码 + 中文含义）；超时 / 无数据不算不可达 */
     private var lastPlayerErrorMessage: String? = null
     /** 点播「仍在缓冲」提示只弹一次，避免反复打扰 */
@@ -1114,6 +1129,8 @@ class PlayerEngine(private val context: Context) {
         val isDirectMkv = !useProxy && !isHls &&
             finalUrl.substringBefore('?').endsWith(".mkv", ignoreCase = true)
         val dataSourceFactory: DataSource.Factory = if (isDirectMkv) {
+            // 让补丁层加载「已停用补丁的源站」记录（跨重启保留，避免每次冷启动都先停 8s 再自愈）
+            MkvCuesPatchDataSource.attach(context)
             DataSource.Factory {
                 MkvCuesPatchDataSource(
                     baseDataSourceFactory.createDataSource(),
@@ -1223,12 +1240,19 @@ class PlayerEngine(private val context: Context) {
         // 续播：prepare 前把起始位置注入 MediaItem。MKV/MP4 等容器在 STATE_READY 瞬间
         // SeekMap(Cues) 可能尚未解析完，此时 seekTo 会被 clamp 回 0（表现为"续播不生效"）；
         // 由 ExoPlayer 在 prepare 过程中应用 startPositionMs 则不受该时序影响。
-        val resumeMs = pendingResumeMs
+        val resumeMs = if (isDirectMkv) 0L else pendingResumeMs
         try {
             if (resumeMs > 0) {
                 p.setMediaItem(builder.build(), resumeMs)
                 Log.d(TAG, "prepare 前注入续播位置: ${resumeMs}ms url=$finalUrl")
             } else {
+                if (isDirectMkv && pendingResumeMs > 0) {
+                    // 这类 MKV 的 Tracks 只在文件尾部（头部 SeekHead 不含 Tracks）。
+                    // 若在 prepare 阶段带 startPosition，播放器会直接在簇位置开始解析，
+                    // 拿不到 Tracks → 永远无解码器（表现为无限缓冲）。
+                    // 因此先从头解析出 Tracks/SeekMap，READY 之后再走 seekTo 续播。
+                    Log.d(TAG, "直连 MKV 忽略 prepare 续播位置 ${pendingResumeMs}ms，先从头解析: $finalUrl")
+                }
                 p.setMediaItem(builder.build())
             }
         } catch (t: Throwable) {
@@ -1339,6 +1363,7 @@ class PlayerEngine(private val context: Context) {
         lastPlayerErrorMessage = null
         softWaitHintShown = false
         directHardFailed = false
+        patchBypassTried = false
         // 防御性释放：任何残留的候选或上一频道 player（仅存 _playerRef）都先释放，
         // 杜绝切台/重载时旧 ExoPlayer + 缓冲未回收导致的内存泄漏
         for (c in raceCandidates) safeRelease(c.exo)
@@ -1484,13 +1509,19 @@ class PlayerEngine(private val context: Context) {
         connStatsJob?.cancel()
         lastTotalBytes = 0L
         var prevBytes = 0L
+        // 数据源逐字节上报的真实读取量（长连接下 AnalyticsListener 要等整段 Load 结束才回调，
+        // 单段几十 GB 的直连 MKV 可能几分钟都不回调一次，速率/已缓存会恒为 0）
+        val liveBaseline = MkvCuesPatchDataSource.liveBytes
         attemptStartedAt = System.currentTimeMillis()
         stallSeconds = 0
         connStatsJob = scope.launch {
             while (true) {
                 delay(1_000)
                 if (raceDecided) break
-                val total = lastTotalBytes
+                val total = maxOf(
+                    MkvCuesPatchDataSource.liveBytes - liveBaseline,
+                    lastTotalBytes
+                )
                 // 真实速率(Kbps) = 1s 窗口内字节增量 × 8 / 1000
                 val kbps = ((total - prevBytes) * 8 / 1000).toInt()
                 prevBytes = total
@@ -1499,15 +1530,34 @@ class PlayerEngine(private val context: Context) {
                 val elapsed = System.currentTimeMillis() - attemptStartedAt
                 if (loadingNow && kbps <= 0 && elapsed > 10_000L) {
                     stallSeconds++
-                    if (stallSeconds >= STALL_FAIL_SEC) {
+                    val patchedVod = isCurrentlyVodLike() && total > 0L &&
+                        !patchBypassTried && MkvCuesPatchDataSource.isPatchApplied(currentPlayingUrl)
+                    val threshold = if (patchedVod) PATCH_STALL_FAIL_SEC else STALL_FAIL_SEC
+                    if (stallSeconds >= threshold) {
                         stallSeconds = 0
-                        if (isCurrentlyVodLike()) {
-                            // 点播：没数据可能只是慢 / 握手 / 解析容器，不是不可达，不切候选也不报错
-                            Log.d(TAG, "点播缓冲暂无数据传输，继续等待: $currentPlayingUrl")
-                        } else {
-                            Log.w(TAG, "连接停滞看门狗：加载中长时间无数据传输，切下一候选 url=${_state.value.currentLoadUrl}")
-                            tryNextAttempt(currentPlayingUrl)
-                            break
+                        when {
+                            patchedVod -> {
+                                // MKV 补丁已生效却持续零数据：典型的「按写入的 Cues 位置 seek 后假死」。
+                                // 停用该源站补丁并重载一次，回退到顺序播放——比一直缓冲好得多。
+                                patchBypassTried = true
+                                MkvCuesPatchDataSource.bypassHostOf(currentPlayingUrl)
+                                val attempt = currentAttempts.getOrNull(currentAttemptIndex) ?: "direct"
+                                Log.w(
+                                    TAG,
+                                    "MKV 补丁导致停滞(${elapsed}ms 无数据)，停用补丁并重载: $currentPlayingUrl"
+                                )
+                                startRace(currentPlayingUrl, listOf(attempt))
+                                break
+                            }
+                            isCurrentlyVodLike() -> {
+                                // 点播：没数据可能只是慢 / 握手 / 解析容器，不是不可达，不切候选也不报错
+                                Log.d(TAG, "点播缓冲暂无数据传输，继续等待: $currentPlayingUrl")
+                            }
+                            else -> {
+                                Log.w(TAG, "连接停滞看门狗：加载中长时间无数据传输，切下一候选 url=${_state.value.currentLoadUrl}")
+                                tryNextAttempt(currentPlayingUrl)
+                                break
+                            }
                         }
                     }
                 } else {
@@ -1542,6 +1592,12 @@ class PlayerEngine(private val context: Context) {
                 when (state) {
                     Player.STATE_READY -> {
                         stopAttemptTimeout()
+                        Log.d(
+                            TAG,
+                            "STATE_READY: duration=${exo.duration} tracks=${exo.currentTracks.groups.size} " +
+                                "types=${exo.currentTracks.groups.joinToString("/") { "${it.type}:${it.length}" }} " +
+                                "pos=${exo.currentPosition} seekable=${exo.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)}"
+                        )
                         refineLiveFromPlayer(exo, url)
                         onRaceWin(cand, token)
                     }

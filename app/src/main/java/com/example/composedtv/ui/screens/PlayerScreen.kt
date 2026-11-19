@@ -696,6 +696,9 @@ fun PlayerScreen(
                     useController = false
                     // 透明快门：首帧前不铺黑底，露出底层渐变蒙版（避免起播黑屏）
                     setShutterBackgroundColor(android.graphics.Color.TRANSPARENT)
+                    // 画面比例非 16:9 时（如 2.35:1 电影）上下会留黑边，
+                    // 这里把 PlayerView 自身底色设为纯黑，避免 App 渐变背景从黑边里透出来
+                    setBackgroundColor(android.graphics.Color.BLACK)
                     layoutParams = android.view.ViewGroup.LayoutParams(
                         android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                         android.view.ViewGroup.LayoutParams.MATCH_PARENT
@@ -828,6 +831,31 @@ fun PlayerScreen(
                 CircularProgressIndicator(
                     color = MaterialTheme.colorScheme.primary,
                     strokeWidth = 3.dp
+                )
+            }
+        }
+
+        // 缓冲期间显示真实下载速率与已缓存字节：用于肉眼判断「是在下数据还是卡在解析容器」。
+        if (!firstFrameRendered || playerState.isLoading) {
+            val mbs = playerState.loadSpeedRealKbps / 8000f
+            val speedText = when {
+                playerState.loadSpeedRealKbps <= 0 -> "0 KB/s"
+                mbs >= 1f -> String.format("%.2f MB/s", mbs)
+                else -> String.format("%.0f KB/s", mbs * 1000f)
+            }
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 16.dp, end = 20.dp)
+                    .background(Color(0xCC000000), RoundedCornerShape(6.dp))
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("↓ $speedText", color = Color(0xFF7CD4FF), fontSize = 13.sp)
+                Text(
+                    "已缓存 ${String.format("%.0f", playerState.totalBytesLoadedMB)} MB",
+                    color = Color(0xCCFFFFFF),
+                    fontSize = 13.sp
                 )
             }
         }

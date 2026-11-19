@@ -95,6 +95,8 @@ android {
         }
         debug {
             isMinifyEnabled = false
+            // 仅用于本机真机验证：与线上包签名不同，另起一个包名并存安装，避免覆盖/卸载丢数据
+            applicationIdSuffix = ".dbg"
         }
     }
 
