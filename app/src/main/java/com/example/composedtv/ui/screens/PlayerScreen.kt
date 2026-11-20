@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.scale
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -54,7 +55,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.State
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -80,6 +83,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -107,6 +111,7 @@ import com.example.composedtv.debug.DebugHudHost
 import com.example.composedtv.player.PlayerEngine
 import com.example.composedtv.player.PlayerState
 import com.example.composedtv.data.remote.ApiClient
+import com.example.composedtv.data.remote.OnlineSubtitleClient
 import com.example.composedtv.player.PlaylistItem
 import com.example.composedtv.ui.components.SettingsDrawer
 import com.example.composedtv.ui.components.SidePanel
@@ -116,6 +121,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.core.tween
+import coil.compose.AsyncImage
 import com.example.composedtv.viewmodel.ChannelEntry
 import com.example.composedtv.viewmodel.PlayerViewModel
 import com.example.composedtv.data.local.LocalFavorite
@@ -247,6 +253,11 @@ fun PlayerScreen(
     val currentPlayer by engine.playerFlow.collectAsState()
     var engineInitialized by remember { mutableStateOf(false) }
 
+    // ===== 影片信息浮层（点播播放中按上方向键唤出）=====
+    var movieInfoVisible by remember { mutableStateOf(false) }
+    var movieInfo by remember { mutableStateOf<OnlineSubtitleClient.MovieInfo?>(null) }
+    var movieInfoLoading by remember { mutableStateOf(false) }
+
     // ===== 字幕选择（外部本地文件播放时可用；CC 键唤出）=====
     var subtitleChooserVisible by remember { mutableStateOf(false) }
     var subtitleOptions by remember { mutableStateOf<List<PlayerEngine.SubtitleOption>>(emptyList()) }
@@ -264,6 +275,17 @@ fun PlayerScreen(
     var vodDuration by remember { mutableStateOf(0L) }
     // 把 VOD 模式同步给 ViewModel，供 MainActivity 在 dispatchKeyEvent 中决定是否拦截左右/确定键
     LaunchedEffect(isVod) { vm.setIsVod(isVod) }
+
+    // 打开浮层时异步查询 IMDb 信息（与字幕流程共用缓存，通常不再走网络）
+    LaunchedEffect(movieInfoVisible) {
+        if (!movieInfoVisible) return@LaunchedEffect
+        val name = playerState.currentName
+        movieInfoLoading = true
+        movieInfo = withContext(Dispatchers.IO) {
+            OnlineSubtitleClient.lookupMovieInfo(name)
+        }
+        movieInfoLoading = false
+    }
 
     val openSubtitleChooser: () -> Unit = {
         subtitleOptions = engine.getSubtitleTracks()
@@ -301,6 +323,17 @@ fun PlayerScreen(
                 return true
             }
             else -> return false
+        }
+    }
+
+    fun handleMovieInfoKey(event: androidx.compose.ui.input.key.KeyEvent): Boolean {
+        if (event.type != KeyEventType.KeyDown) return false
+        return when (event.key) {
+            Key.Back, Key.DirectionDown, Key.DirectionUp, Key.DirectionCenter, Key.Enter, Key.Menu -> {
+                movieInfoVisible = false
+                true
+            }
+            else -> true // 模态浮层吞掉其余按键，避免作用到底层播放器
         }
     }
 
@@ -348,8 +381,10 @@ fun PlayerScreen(
             KeyEvent.KEYCODE_DPAD_UP -> {
                 if (inControlFocus) {
                     vodButtonFocusIndex = ((vodButtonFocusIndex!! - 1) + VOD_BUTTON_COUNT) % VOD_BUTTON_COUNT
+                } else {
+                    // 播放中（控制条未聚焦）：上键唤出 IMDb 影片信息浮层
+                    movieInfoVisible = true
                 }
-                // 未聚焦时上键不切台，仅重置自动隐藏计时
                 vodControlsAutoHideKey++
                 return true
             }
@@ -591,7 +626,7 @@ fun PlayerScreen(
             .focusTarget()
             .focusProperties {
                 // 外部面板显示期间，根容器也不可作为焦点目标，确保焦点只能落在面板内的输入框/按钮上
-                canFocus = !uiState.settingsVisible && !uiState.sidePanelVisible && !showExternalPanel
+                canFocus = !uiState.settingsVisible && !uiState.sidePanelVisible && !showExternalPanel && !movieInfoVisible
             }
             // 双重按键监听：onPreviewKeyEvent（事件下沉阶段）+ onKeyEvent（事件上浮阶段）
             // 某些 Android TV 设备/PlayerView 可能在下沉阶段消费掉事件，此时上浮阶段仍能捕获
@@ -601,6 +636,7 @@ fun PlayerScreen(
                     // 外部「保存到收藏」面板显示时：所有按键都交给面板内的输入框 / 系统输入法 / 按钮，
                     // 根布局不得拦截（否则确认键会弹节目单、方向键无法移动光标与焦点）
                     showExternalPanel -> false
+                    movieInfoVisible -> handleMovieInfoKey(event)
                     subtitleChooserVisible -> handleSubtitleChooserKey(event)
                     event.key.nativeKeyCode == KeyEvent.KEYCODE_CAPTIONS && event.type == KeyEventType.KeyDown -> {
                         openSubtitleChooser()
@@ -1021,10 +1057,19 @@ fun PlayerScreen(
             )
         }
 
+        // IMDb 影片信息浮层：上方向键唤出，海报做背景，显示简介与主要信息
+        if (movieInfoVisible) {
+            MovieInfoOverlay(
+                info = movieInfo,
+                loading = movieInfoLoading,
+                onDismiss = { movieInfoVisible = false }
+            )
+        }
+
         // VOD 控制条（外部本地文件播放时显示：进度/快退快进/字幕/暂停）
         // 外部「保存到收藏」面板显示期间不渲染控制条：否则其按钮仍可被聚焦，
         // 导致遥控器方向键"逃"出面板、作用在底层控制条上。面板是模态的，期间只接受面板内输入。
-        if (isVod && vodControlsVisible && !showExternalPanel) {
+        if (isVod && vodControlsVisible && !showExternalPanel && !movieInfoVisible) {
             VodControlBar(
                 positionMs = vodPosition,
                 durationMs = vodDuration,
@@ -1524,6 +1569,179 @@ private fun formatTime(ms: Long): String {
     val s = totalSec % 60
     return if (h > 0) String.format("%02d:%02d:%02d", h, m, s)
     else String.format("%02d:%02d", m, s)
+}
+
+@Composable
+private fun MovieInfoOverlay(
+    info: OnlineSubtitleClient.MovieInfo?,
+    loading: Boolean,
+    onDismiss: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xF2080A10))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onDismiss
+            )
+    ) {
+        // 海报做背景：放大裁剪 + 暗化渐变，保证文字可读
+        if (info?.posterUrl != null) {
+            AsyncImage(
+                model = info.posterUrl,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize().alpha(0.38f)
+            )
+        }
+        Box(
+            modifier = Modifier.fillMaxSize().background(
+                Brush.horizontalGradient(
+                    listOf(Color(0xF2080A10), Color(0xD0080A10), Color(0x33080A10))
+                )
+            )
+        )
+
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 64.dp, vertical = 48.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            val poster = info?.posterUrl
+            if (poster != null) {
+                AsyncImage(
+                    model = poster,
+                    contentDescription = info.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .width(230.dp)
+                        .height(330.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .border(1.dp, Color(0x66FFFFFF), RoundedCornerShape(12.dp))
+                )
+                Spacer(modifier = Modifier.width(32.dp))
+            }
+
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "影片信息 · IMDb + Wikipedia",
+                    color = Color(0xFF4C9AFF),
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+
+                when {
+                    loading -> {
+                        CircularProgressIndicator(color = Color(0xFF4C9AFF))
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Text("正在查询影片资料…", color = Color(0xFFB9C2D0), fontSize = 18.sp)
+                    }
+                    info == null -> {
+                        Text(
+                            text = "未找到匹配的 IMDb 影片信息",
+                            color = Color.White,
+                            fontSize = 28.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    else -> {
+                        Text(
+                            text = info.title,
+                            color = Color.White,
+                            fontSize = 40.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 2
+                        )
+                        if (info.titleZh.isNotBlank() &&
+                            !info.titleZh.equals(info.title, ignoreCase = true)
+                        ) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = info.titleZh,
+                                color = Color(0xFFCFE4FF),
+                                fontSize = 24.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(12.dp))
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            info.year?.let { InfoChip(text = "${it}年") }
+                            if (info.country.isNotBlank()) InfoChip(text = info.country)
+                            if (info.genres.isNotBlank()) InfoChip(text = info.genres)
+                            InfoChip(text = info.descriptionZh.ifBlank { info.description })
+                            if (info.rank > 0) InfoChip(text = "IMDb 热度 #${info.rank}")
+                            info.imdbId?.let { InfoChip(text = it) }
+                        }
+                        Spacer(modifier = Modifier.height(18.dp))
+
+                        if (info.director.isNotBlank()) {
+                            Text("导演", color = Color(0xFFFF6B35), fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(info.director, color = Color(0xFFE6EAF2), fontSize = 20.sp, maxLines = 1)
+                            Spacer(modifier = Modifier.height(14.dp))
+                        }
+
+                        if (info.cast.isNotBlank()) {
+                            Text("主演", color = Color(0xFFFF6B35), fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(info.cast, color = Color(0xFFE6EAF2), fontSize = 20.sp, maxLines = 2)
+                            Spacer(modifier = Modifier.height(18.dp))
+                        }
+
+                        Text(
+                            text = if (info.plotIsChinese) "简介" else "简介（英文）",
+                            color = Color(0xFFFF6B35),
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = info.plot,
+                            color = Color(0xFFC8D0DC),
+                            fontSize = 18.sp,
+                            lineHeight = 26.sp,
+                            maxLines = 6
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = if (info.wikiUrl != null) "资料来源：IMDb Suggest + Wikipedia（按上键收起）"
+                                   else "资料来源：IMDb Suggest（按上键收起）",
+                            color = Color(0x88FFFFFF),
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(28.dp))
+                Text(
+                    text = "按 上键 / 下键 / 返回 关闭",
+                    color = Color(0x99FFFFFF),
+                    fontSize = 14.sp
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun InfoChip(text: String) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = Color(0x33FFFFFF)
+    ) {
+        Text(
+            text = text,
+            color = Color.White,
+            fontSize = 14.sp,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+        )
+    }
 }
 
 @Composable

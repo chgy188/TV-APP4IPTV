@@ -174,6 +174,9 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.squareup.okhttp3:logging-interceptor:4.12.0")
 
+    // 网络图片（IMDb 海报）：coil-compose 2.6 兼容 Compose 1.6 / compileSdk 35
+    implementation("io.coil-kt:coil-compose:2.6.0")
+
     // 二维码生成（官网二维码，纯 Java 核心库，体积小、无 Android 依赖）
     implementation("com.google.zxing:core:3.5.3")
 

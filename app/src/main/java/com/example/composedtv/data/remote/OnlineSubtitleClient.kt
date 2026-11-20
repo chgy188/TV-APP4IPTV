@@ -41,6 +41,13 @@ object OnlineSubtitleClient {
     private const val OPENSUBTITLES_PASSWORD = "Robin@0312"
     private const val OS_USER_AGENT = "TVAppSubtitle v1.0"
 
+    /** Wikipedia 公开 REST：无 key 补充国家、类型、导演、一句话简介和海报 */
+    private const val WIKI_SEARCH = "https://api.wikimedia.org/core/v1/wikipedia/en/search/page"
+    private const val WIKI_SUMMARY = "https://en.wikipedia.org/api/rest_v1/page/summary"
+    private const val WIKI_EN_API = "https://en.wikipedia.org/w/api.php"
+    private const val WIKI_ZH_SUMMARY = "https://zh.wikipedia.org/api/rest_v1/page/summary"
+    private const val WIKI_UA = "TVAppSubtitle/1.0 (Android; personal IPTV player)"
+
     /** Assrt 返回 JSON 为 GB18030 编码 */
     private val GB18030: Charset = Charset.forName("GB18030")
 
@@ -79,6 +86,12 @@ object OnlineSubtitleClient {
 
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
+    /** IMDb 解析/影片信息缓存：字幕流程和 UP 键详情浮层复用同一份结果 */
+    @Volatile private var cachedImdbKey: String? = null
+    @Volatile private var cachedImdb: ImdbInfo? = null
+    @Volatile private var cachedMovieKey: String? = null
+    @Volatile private var cachedMovie: MovieInfo? = null
+
     /** 通用客户端：OpenSubtitles 在弱网下较慢，给足 callTimeout 上限 */
     private val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -108,8 +121,36 @@ object OnlineSubtitleClient {
         Log.w(TAG, "Assrt 网络不可用，未来 5 分钟跳过，直接走 OpenSubtitles")
     }
 
-    /** IMDb 解析结果 */
-    data class ImdbInfo(val title: String, val year: Int?, val imdbId: String?)
+    /** IMDb 解析结果（suggest 免费接口可拿海报、主演、类型和热度排名） */
+    data class ImdbInfo(
+        val title: String,
+        val year: Int?,
+        val imdbId: String?,
+        val posterUrl: String? = null,
+        val cast: String = "",
+        val typeLabel: String = "",
+        val rank: Int = 0
+    )
+
+    /** 影片详情浮层展示数据 */
+    data class MovieInfo(
+        val imdbId: String?,
+        val title: String,
+        val year: Int?,
+        val typeLabel: String,
+        val cast: String,
+        val posterUrl: String?,
+        val rank: Int,
+        val plot: String,
+        val description: String = "",
+        val country: String = "",
+        val genres: String = "",
+        val director: String = "",
+        val wikiUrl: String? = null,
+        val titleZh: String = "",
+        val descriptionZh: String = "",
+        val plotIsChinese: Boolean = false
+    )
 
     /** 下载好的字幕结果 */
     data class Result(val file: File, val label: String)
@@ -453,12 +494,15 @@ object OnlineSubtitleClient {
      */
     fun resolveImdb(cleanTitle: String, year: Int?): ImdbInfo? {
         if (cleanTitle.isBlank()) return null
+        val cacheKey = "$cleanTitle|$year"
+        if (cacheKey == cachedImdbKey) return cachedImdb
+
         val slug = cleanTitle.lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "")
         val first = slug.firstOrNull() ?: return null
         val encoded = java.net.URLEncoder.encode(cleanTitle, "UTF-8")
         val url = "$IMDB_SUGGEST/$first/$encoded.json"
         val body = get(url) ?: return null
-        return try {
+        val result = try {
             val arr = JSONObject(body).optJSONArray("d") ?: return null
             var best: ImdbInfo? = null
             var bestScore = Int.MAX_VALUE
@@ -474,7 +518,15 @@ object OnlineSubtitleClient {
                 val score = if (year != null && y != null) kotlin.math.abs(y - year) else 0
                 if (score < bestScore) {
                     bestScore = score
-                    best = ImdbInfo(title, y, id)
+                    best = ImdbInfo(
+                        title = title,
+                        year = y,
+                        imdbId = id,
+                        posterUrl = o.optJSONObject("i")?.optString("imageUrl", "")?.takeIf { it.startsWith("http") },
+                        cast = o.optString("s", ""),
+                        typeLabel = o.optString("tl", "").ifBlank { q },
+                        rank = o.optInt("rank", 0)
+                    )
                 }
             }
             best
@@ -482,6 +534,162 @@ object OnlineSubtitleClient {
             Log.w(TAG, "IMDb 解析失败: ${t.message}")
             null
         }
+        cachedImdbKey = cacheKey
+        cachedImdb = result
+        return result
+    }
+
+    /** 供播放页 UP 键详情浮层调用：IMDb 基本信息 + Wikipedia 无 key 补充国家/类型/导演/简介 */
+    fun lookupMovieInfo(rawTitle: String): MovieInfo? {
+        if (rawTitle.isBlank()) return null
+        if (rawTitle == cachedMovieKey) return cachedMovie
+        val (cleanTitle, year) = cleanTitleAndYear(rawTitle)
+        Log.d(TAG, "查询影片信息: raw=$rawTitle clean=$cleanTitle year=$year")
+        val imdb = resolveImdb(cleanTitle, year) ?: return null
+        val type = imdb.typeLabel.ifBlank { "电影" }
+        val base = MovieInfo(
+            imdbId = imdb.imdbId,
+            title = imdb.title,
+            year = imdb.year,
+            typeLabel = type,
+            cast = imdb.cast,
+            posterUrl = imdb.posterUrl,
+            rank = imdb.rank,
+            plot = "暂未获取到剧情简介。"
+        )
+        // 片单本身带中文名时直接用；否则交给 Wikipedia 语言链接补充
+        val baseWithZh = if (containsCjk(cleanTitle)) base.copy(titleZh = cleanTitle) else base
+        val info = enrichFromWikipedia(baseWithZh, cleanTitle, year).let {
+            if (it.descriptionZh.isBlank()) {
+                it.copy(descriptionZh = buildChineseDescription(it.year, it.genres, it.typeLabel))
+            } else it
+        }
+        cachedMovieKey = rawTitle
+        cachedMovie = info
+        return info
+    }
+
+    /** Wikipedia 补充：搜索条目 → 取 summary（extract/description/thumbnail），失败则保留 IMDb 基础信息 */
+    private fun enrichFromWikipedia(base: MovieInfo, cleanTitle: String, year: Int?): MovieInfo {
+        val wikiHeaders = mapOf("User-Agent" to WIKI_UA, "Accept" to "application/json")
+        val query = if (year != null) "$cleanTitle $year film" else "$cleanTitle film"
+        val searchUrl = "$WIKI_SEARCH?q=${encode(query)}&limit=3"
+        val searchBody = get(searchUrl, headers = wikiHeaders) ?: return base
+        val pages = runCatching { JSONObject(searchBody).optJSONArray("pages") }.getOrNull() ?: return base
+        if (pages.length() == 0) return base
+
+        var pageKey = ""
+        for (i in 0 until pages.length()) {
+            val p = pages.optJSONObject(i) ?: continue
+            val key = p.optString("key", "")
+            if (key.isBlank()) continue
+            val excerpt = p.optString("excerpt", "")
+            if (year == null || excerpt.contains(year.toString()) || p.optString("description", "").contains(year.toString())) {
+                pageKey = key
+                break
+            }
+        }
+        if (pageKey.isBlank()) pageKey = pages.optJSONObject(0)?.optString("key", "").orEmpty()
+        if (pageKey.isBlank()) return base
+
+        val summaryUrl = "$WIKI_SUMMARY/${encode(pageKey)}"
+        val summaryBody = get(summaryUrl, headers = wikiHeaders) ?: return base
+        val s = runCatching { JSONObject(summaryBody) }.getOrNull() ?: return base
+        val extract = s.optString("extract", "")
+        val description = s.optString("description", "")
+        if (extract.isBlank() && description.isBlank()) return base
+
+        val poster = base.posterUrl ?: s.optJSONObject("thumbnail")?.optString("source", "")
+            ?.takeIf { it.startsWith("http") }
+        val wikiUrl = s.optJSONObject("content_urls")?.optJSONObject("desktop")?.optString("page", "")
+            ?.takeIf { it.startsWith("http") }
+        val genres = parseGenres(description.ifBlank { extract })
+
+        // 中文片名/中文简介：优先取英文条目的 zh 语言链接，再取中文维基 summary
+        val zhTitle = base.titleZh.ifBlank { lookupZhTitle(pageKey, wikiHeaders) }
+        var finalPlot = extract.ifBlank { description }
+        var plotIsChinese = containsCjk(finalPlot)
+        if (zhTitle.isNotBlank()) {
+            val zhSummaryBody = get("$WIKI_ZH_SUMMARY/${encode(zhTitle)}", headers = wikiHeaders)
+            val zh = runCatching { zhSummaryBody?.let { JSONObject(it) } }.getOrNull()
+            val zhExtract = zh?.optString("extract", "").orEmpty()
+            if (zhExtract.isNotBlank()) {
+                finalPlot = zhExtract
+                plotIsChinese = true
+            }
+        }
+
+        return base.copy(
+            posterUrl = poster,
+            plot = finalPlot,
+            plotIsChinese = plotIsChinese,
+            description = description,
+            descriptionZh = buildChineseDescription(base.year, genres, base.typeLabel),
+            country = parseCountry("$description $extract"),
+            genres = genres,
+            director = Regex("directed by ([^,.;]+)", RegexOption.IGNORE_CASE)
+                .find(extract)?.groupValues?.get(1)?.trim().orEmpty(),
+            wikiUrl = wikiUrl,
+            titleZh = zhTitle
+        )
+    }
+
+    /** 英文维基条目的中文语言链接 → 中文片名（无 key，失败返回空） */
+    private fun lookupZhTitle(pageKey: String, headers: Map<String, String>): String {
+        val url = "$WIKI_EN_API?action=query&prop=langlinks&lllang=zh&lllimit=1&format=json&titles=${encode(pageKey)}"
+        val body = get(url, headers = headers) ?: return ""
+        return runCatching {
+            val pages = JSONObject(body).optJSONObject("query")?.optJSONObject("pages") ?: return ""
+            val first = pages.keys().next() ?: return ""
+            val links = pages.optJSONObject(first)?.optJSONArray("langlinks") ?: return ""
+            links.optJSONObject(0)?.optString("*", "").orEmpty()
+        }.getOrDefault("")
+    }
+
+    private fun containsCjk(text: String): Boolean =
+        text.any { it.code in 0x4E00..0x9FFF || it.code in 0x3400..0x4DBF }
+
+    private fun typeZh(type: String): String = when {
+        type.contains("TV series", ignoreCase = true) -> "电视剧"
+        type.contains("TV movie", ignoreCase = true) -> "电视电影"
+        type.contains("mini", ignoreCase = true) -> "迷你剧"
+        type.contains("short", ignoreCase = true) -> "短片"
+        type.contains("feature", ignoreCase = true) -> "电影"
+        type.contains("film", ignoreCase = true) -> "电影"
+        else -> type
+    }
+
+    private fun buildChineseDescription(year: Int?, genres: String, type: String): String = buildString {
+        year?.let { append("${it}年 ") }
+        if (genres.isNotBlank()) append(genres)
+        append(typeZh(type))
+    }
+
+    private fun parseCountry(text: String): String {
+        val map = mapOf(
+            "american" to "美国", "french" to "法国", "british" to "英国", "german" to "德国",
+            "italian" to "意大利", "spanish" to "西班牙", "japanese" to "日本", "korean" to "韩国",
+            "chinese" to "中国", "canadian" to "加拿大", "australian" to "澳大利亚", "indian" to "印度",
+            "russian" to "俄罗斯", "brazilian" to "巴西", "mexican" to "墨西哥", "swedish" to "瑞典",
+            "danish" to "丹麦", "norwegian" to "挪威", "finnish" to "芬兰", "dutch" to "荷兰",
+            "belgian" to "比利时", "swiss" to "瑞士", "austrian" to "奥地利", "polish" to "波兰"
+        )
+        val lower = text.lowercase(Locale.US)
+        return map.entries.firstOrNull { lower.contains(it.key) }?.value ?: ""
+    }
+
+    private fun parseGenres(text: String): String {
+        val map = linkedMapOf(
+            "action" to "动作", "adventure" to "冒险", "thriller" to "惊悚", "drama" to "剧情",
+            "comedy" to "喜剧", "horror" to "恐怖", "romance" to "爱情", "romantic" to "爱情",
+            "sci-fi" to "科幻", "science fiction" to "科幻", "fantasy" to "奇幻", "crime" to "犯罪",
+            "documentary" to "纪录片", "animation" to "动画", "animated" to "动画", "mystery" to "悬疑",
+            "western" to "西部", "war" to "战争", "musical" to "歌舞", "biography" to "传记",
+            "biographical" to "传记", "history" to "历史", "historical" to "历史", "family" to "家庭",
+            "sport" to "体育", "sports" to "体育", "superhero" to "超级英雄"
+        )
+        val lower = text.lowercase(Locale.US)
+        return map.filter { lower.contains(it.key) }.values.distinct().joinToString(" / ")
     }
 
     /**

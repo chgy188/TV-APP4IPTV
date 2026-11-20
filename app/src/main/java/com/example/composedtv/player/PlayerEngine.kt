@@ -681,7 +681,7 @@ class PlayerEngine(private val context: Context) {
         var done = false
         exo.addListener(object : Player.Listener {
             override fun onTracksChanged(tracks: Tracks) {
-                if (done || _playerRef.value !== exo) return
+                if (done || !autoSubtitleEnabled || _playerRef.value !== exo) return
                 for (group in tracks.groups) {
                     if (group.type != C.TRACK_TYPE_TEXT) continue
                     for (i in 0 until group.length) {
@@ -734,14 +734,28 @@ class PlayerEngine(private val context: Context) {
         autoSubtitleJob = null
         val player = playerFlow.value ?: return
         val params = player.trackSelectionParameters.buildUpon()
+            // 关键：自动外挂字幕会写入 TrackSelectionOverride，不清除它会导致手动切换无效
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
         if (option == null) {
             params.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
             preferredTextLanguages = null
+            Log.d(TAG, "手动字幕：关闭字幕（已清除轨道 override）")
         } else {
             params.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
             if (option.language != null) {
                 preferredTextLanguages = listOf(option.language)
                 params.setPreferredTextLanguages(option.language)
+            }
+            // 用 id=gi:ti 精确选中用户点的轨道，避免同语言多条轨时仍选回外挂/英文轨
+            val parts = option.id.split(":")
+            val gi = parts.getOrNull(0)?.toIntOrNull()
+            val ti = parts.getOrNull(1)?.toIntOrNull()
+            val group = if (gi != null) player.currentTracks.groups.getOrNull(gi) else null
+            if (group != null && group.type == C.TRACK_TYPE_TEXT && ti != null && ti in 0 until group.length) {
+                params.addOverride(TrackSelectionOverride(group.mediaTrackGroup, ti))
+                Log.d(TAG, "手动字幕：精确选中 ${option.label} group=$gi index=$ti lang=${option.language}")
+            } else {
+                Log.w(TAG, "手动字幕：无法定位轨道 ${option.id} ${option.label}，仅按语言偏好选择")
             }
         }
         player.trackSelectionParameters = params.build()
@@ -1112,9 +1126,9 @@ class PlayerEngine(private val context: Context) {
         if (isDomestic(country)) {
             return listOf("direct")
         }
-        val lower = url.lowercase()
-        val isHls = lower.contains(".m3u8") || lower.contains(".m3u")
-        if (!isHls) return listOf("direct")
+        // 非 HLS（MP4/MKV/TS 等）：也保留代理兜底。直连正常时不会走到代理；
+        // 只有明确 onPlayerError（如源站返回空 HTML 导致容器解析失败）才立即切代理。
+        return listOf("direct", "proxy")
         // 所有设备（含 legacy / 极米）统一串行 [direct, proxy]：
         // 串行模式下同时刻仅存在 1 个 ExoPlayer，不会双解码 OOM，
         // legacy 也安全享受"直连失败→代理兜底"，无需 handlePlayFailure 里的旧代理补试分支。
@@ -2099,7 +2113,7 @@ class PlayerEngine(private val context: Context) {
             PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ->
                 "媒体索引 / 容器解析失败：源格式损坏或不是预期格式。"
             PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ->
-                "不支持的媒体容器格式。"
+                "片源返回空数据或网页（链接可能失效），也可能是不支持的容器格式；可右键重载或切换代理。"
             PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ->
                 "解码器初始化失败：设备不支持该编码，可尝试降码率 / 换源。"
             PlaybackException.ERROR_CODE_DECODING_FAILED ->
