@@ -1,0 +1,554 @@
+package com.example.composedtv.data.remote
+
+import android.content.Context
+import android.util.Log
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.nio.charset.Charset
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+import java.util.zip.ZipInputStream
+
+/**
+ * 在线中文字幕客户端：IMDb 解析片名 → Assrt 搜索/下载，失败后回退 OpenSubtitles。
+ *
+ * 流程（供 PlayerEngine 在点播且无内嵌中文字幕时调用）：
+ * 1. [resolveImdb]：IMDb 官方 suggest（免费、无配额）把片名/年份解析成准确片名和 IMDb ID，
+ *    消除 M3U 里 |MULTI| 前缀与直译片名带来的歧义。
+ * 2. Assrt：用「准确片名 年份」搜索中文字幕，detail 拿直链下载，支持 ZIP/ASS/SRT。
+ * 3. OpenSubtitles：Assrt 无结果时，用 IMDb ID + zh-CN 搜索并下载 SRT。
+ *
+ * 配额：Assrt 约 5 次/分钟，内部做 12 秒节流；OpenSubtitles 登录限流 1 次/秒，
+ * 下载约 20 次/天，仅在 Assrt 失败时才用。下载结果缓存在 filesDir/online_subtitles/。
+ */
+object OnlineSubtitleClient {
+    private const val TAG = "OnlineSubtitle"
+
+    // 用户提供的 Assrt API 密钥（32 位），配额约 5 次/分钟
+    private const val ASSRT_TOKEN = "H1bUDjs5DGPXytp3EYmi1yYipup0ePMR"
+    private const val ASSRT_BASE = "https://api.assrt.net/v1"
+    private const val IMDB_SUGGEST = "https://v2.sg.media-imdb.com/suggestion"
+
+    // OpenSubtitles：API Key 用于所有请求，登录 token 用于下载
+    private const val OPENSUBTITLES_API_KEY = "OEgUW3aItzq4gKQPGwzQ1v7vLRKYcpEk"
+    private const val OPENSUBTITLES_BASE = "https://api.opensubtitles.com/api/v1"
+    private const val OPENSUBTITLES_USERNAME = "robinz2026"
+    private const val OPENSUBTITLES_PASSWORD = "Robin@0312"
+    private const val OS_USER_AGENT = "TVAppSubtitle v1.0"
+
+    /** Assrt 返回 JSON 为 GB18030 编码 */
+    private val GB18030: Charset = Charset.forName("GB18030")
+
+    /** 请求间隔节流：Assrt 5次/分钟，留余量按 12 秒一次 */
+    private const val MIN_REQUEST_INTERVAL_MS = 12_000L
+    @Volatile private var lastAssrtRequestAt = 0L
+
+    /** OpenSubtitles 登录限流 1 次/秒，token 进程内缓存 */
+    private const val OS_LOGIN_INTERVAL_MS = 1_200L
+    @Volatile private var lastOsLoginAt = 0L
+    @Volatile private var osToken: String? = null
+
+    private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+
+    private val client: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
+
+    /** IMDb 解析结果 */
+    data class ImdbInfo(val title: String, val year: Int?, val imdbId: String?)
+
+    /** 下载好的字幕结果 */
+    data class Result(val file: File, val label: String)
+
+    private fun md5(s: String): String =
+        MessageDigest.getInstance("MD5").digest(s.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+    private fun subtitleDir(context: Context): File =
+        File(context.filesDir, "online_subtitles").apply { if (!exists()) mkdirs() }
+
+    private fun get(
+        url: String,
+        charset: Charset = Charsets.UTF_8,
+        headers: Map<String, String> = emptyMap()
+    ): String? {
+        val builder = Request.Builder()
+            .url(url)
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36")
+        headers.forEach { (k, v) -> builder.header(k, v) }
+        val req = builder.get().build()
+        return try {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    Log.w(TAG, "GET 失败 ${resp.code}: $url")
+                    return null
+                }
+                val bytes = resp.body?.bytes() ?: return null
+                String(bytes, charset)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "GET 异常: ${t.message} url=$url")
+            null
+        }
+    }
+
+    /** 统一 JSON POST，供 OpenSubtitles 登录/下载使用 */
+    private fun post(url: String, json: String, headers: Map<String, String>): String? {
+        val builder = Request.Builder()
+            .url(url)
+            .header("User-Agent", OS_USER_AGENT)
+            .header("Accept", "application/json")
+        headers.forEach { (k, v) -> builder.header(k, v) }
+        val req = builder.post(json.toRequestBody(JSON_MEDIA)).build()
+        return try {
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    Log.w(TAG, "POST 失败 ${resp.code}: ${body.take(200)} url=$url")
+                    return null
+                }
+                body
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "POST 异常: ${t.message} url=$url")
+            null
+        }
+    }
+
+    /** 下载字节流（字幕可能是 zip 二进制，必须按字节读取） */
+    private fun getBytes(url: String): ByteArray? {
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36")
+            .get()
+            .build()
+        return try {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    Log.w(TAG, "字幕下载失败 ${resp.code}: $url")
+                    return null
+                }
+                resp.body?.bytes()
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "字幕下载异常: ${t.message}")
+            null
+        }
+    }
+
+    /**
+     * 把下载内容解析为 UTF-8 SRT 文本：
+     * - ZIP（PK 魔数）：解压，优先取 .srt，其次 .ass/.ssa 转 SRT
+     * - 纯文本：按 BOM/GB18030 解码；ass/ssa 内容转 SRT
+     */
+    private fun parseToSrt(bytes: ByteArray): String? {
+        val isZip = bytes.size > 2 && bytes[0] == 0x50.toByte() && bytes[1] == 0x4B.toByte()
+        val rawText: String
+        val ext: String
+        if (isZip) {
+            var srtEntry: Pair<String, ByteArray>? = null
+            var assEntry: Pair<String, ByteArray>? = null
+            try {
+                ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
+                    var e = zis.nextEntry
+                    while (e != null) {
+                        if (!e.isDirectory) {
+                            val data = zis.readBytes()
+                            val name = e.name.lowercase(Locale.US)
+                            if (name.endsWith(".srt")) { srtEntry = e.name to data; break }
+                            if (name.endsWith(".ass") || name.endsWith(".ssa")) {
+                                if (assEntry == null) assEntry = e.name to data
+                            }
+                        }
+                        e = zis.nextEntry
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "解压字幕失败: ${t.message}")
+            }
+            val chosen = srtEntry ?: assEntry ?: return null
+            ext = chosen.first.substringAfterLast('.', "srt").lowercase(Locale.US)
+            rawText = decodeSubtitleBytes(chosen.second)
+        } else {
+            ext = "srt"
+            rawText = decodeSubtitleBytes(bytes)
+        }
+        val text = rawText.removePrefix("\uFEFF").trim()
+        if (text.contains("pan.baidu.com", ignoreCase = true) || text.length < 40) return null
+        // ASS/SSA 需转成 SRT，ExoPlayer 不原生支持 ASS 文本轨
+        return if (ext == "ass" || ext == "ssa" || text.startsWith("[Script Info]", ignoreCase = true)) {
+            assToSrt(text)
+        } else text
+    }
+
+    private fun decodeSubtitleBytes(bytes: ByteArray): String {
+        // 有 UTF-8 BOM 或能正确解码则按 UTF-8，否则按 GB18030
+        if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) {
+            return String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
+        }
+        val utf8 = String(bytes, Charsets.UTF_8)
+        // UTF-8 解码出现替换字符说明不是 UTF-8，回退 GB18030
+        return if (utf8.contains('\uFFFD')) String(bytes, GB18030) else utf8
+    }
+
+    /** 简易 ASS/SSA → SRT：提取 Dialogue 的起止时间与文本，丢弃样式 */
+    private fun assToSrt(ass: String): String? {
+        val sb = StringBuilder()
+        var index = 1
+        // 读取 [V4+ Styles]/[Events] 里的 Format 行以确定 Dialogue 字段顺序
+        val formatLine = ass.lineSequence()
+            .firstOrNull { it.trimStart().startsWith("Format:", ignoreCase = true) && it.contains("Start", ignoreCase = true) }
+        val fields = formatLine?.removePrefix("Format:")?.split(",")?.map { it.trim().lowercase(Locale.US) }
+        val startIdx = fields?.indexOf("start") ?: 1
+        val endIdx = fields?.indexOf("end") ?: 2
+        val textIdx = fields?.indexOfFirst { it == "text" } ?: 9
+        for (line in ass.lineSequence()) {
+            if (!line.trimStart().startsWith("Dialogue:", ignoreCase = true)) continue
+            val parts = line.substringAfter(":").split(",")
+            if (parts.size <= maxOf(startIdx, endIdx, textIdx)) continue
+            val start = assTimeToSrt(parts[startIdx].trim())
+            val end = assTimeToSrt(parts[endIdx].trim())
+            var text = parts.subList(textIdx, parts.size).joinToString(",")
+            // 去掉 ASS 内联样式标签 {\...}
+            text = text.replace(Regex("\\{[^}]*\\}"), "")
+                .replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ")
+            if (text.isBlank()) continue
+            sb.append(index++).append('\n')
+                .append(start).append(" --> ").append(end).append('\n')
+                .append(text.trim()).append("\n\n")
+        }
+        return sb.toString().takeIf { it.isNotBlank() }
+    }
+
+    /** ASS 时间 0:00:01.23 → SRT 00:00:01,230 */
+    private fun assTimeToSrt(t: String): String {
+        val p = t.split(":")
+        if (p.size != 3) return "00:00:00,000"
+        val h = p[0].toIntOrNull() ?: 0
+        val m = p[1].toIntOrNull() ?: 0
+        val sec = p[2].toDoubleOrNull() ?: 0.0
+        val totalMs = ((h * 3600 + m * 60 + sec) * 1000).toLong()
+        val hh = totalMs / 3_600_000
+        val mm = (totalMs % 3_600_000) / 60_000
+        val ss = (totalMs % 60_000) / 1000
+        val ms = totalMs % 1000
+        return "%02d:%02d:%02d,%03d".format(hh, mm, ss, ms)
+    }
+
+    /** Assrt 请求节流：必要时阻塞等待，避免超过 5次/分钟 */
+    private fun throttle() {
+        val wait = MIN_REQUEST_INTERVAL_MS - (System.currentTimeMillis() - lastAssrtRequestAt)
+        if (wait > 0) {
+            try { Thread.sleep(wait) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+        }
+        lastAssrtRequestAt = System.currentTimeMillis()
+    }
+
+    /** OpenSubtitles 登录，token 进程内缓存；登录接口限流 1 次/秒 */
+    private fun openSubtitlesToken(): String? {
+        osToken?.let { return it }
+        val wait = OS_LOGIN_INTERVAL_MS - (System.currentTimeMillis() - lastOsLoginAt)
+        if (wait > 0) {
+            try { Thread.sleep(wait) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+        }
+        lastOsLoginAt = System.currentTimeMillis()
+        val body = JSONObject()
+            .put("username", OPENSUBTITLES_USERNAME)
+            .put("password", OPENSUBTITLES_PASSWORD)
+            .toString()
+        val resp = post(
+            "$OPENSUBTITLES_BASE/login",
+            body,
+            mapOf("Api-Key" to OPENSUBTITLES_API_KEY, "Content-Type" to "application/json")
+        ) ?: return null
+        val token = runCatching { JSONObject(resp).optString("token") }
+            .getOrNull()?.takeIf { it.isNotBlank() }
+        if (token == null) {
+            Log.w(TAG, "OpenSubtitles 登录未返回 token: ${resp.take(200)}")
+            return null
+        }
+        osToken = token
+        Log.d(TAG, "OpenSubtitles 登录成功")
+        return token
+    }
+
+    /** OpenSubtitles 回退：IMDb ID + zh-CN 搜索并下载 SRT */
+    private fun findOpenSubtitle(
+        context: Context,
+        contentKey: String,
+        imdbId: String?,
+        queryTitle: String,
+        queryYear: Int?
+    ): Result? {
+        val searchUrl = if (!imdbId.isNullOrBlank()) {
+            "$OPENSUBTITLES_BASE/subtitles?imdb_id=${imdbId.removePrefix("tt")}&languages=zh-CN"
+        } else {
+            val q = if (queryYear != null) "$queryTitle $queryYear" else queryTitle
+            "$OPENSUBTITLES_BASE/subtitles?query=${encode(q)}&languages=zh-CN"
+        }
+        val searchBody = get(
+            searchUrl,
+            headers = mapOf(
+                "Api-Key" to OPENSUBTITLES_API_KEY,
+                "User-Agent" to OS_USER_AGENT,
+                "Accept" to "application/json"
+            )
+        ) ?: return null
+        val data = runCatching { JSONObject(searchBody).optJSONArray("data") }.getOrNull() ?: run {
+            Log.w(TAG, "OpenSubtitles 搜索响应解析失败: ${searchBody.take(200)}")
+            return null
+        }
+
+        var bestFileId: Int? = null
+        var bestLabel = ""
+        var bestScore = Int.MAX_VALUE
+        for (i in 0 until data.length()) {
+            val attr = data.optJSONObject(i)?.optJSONObject("attributes") ?: continue
+            val lang = attr.optString("language", "")
+            if (lang != "zh-CN" && !lang.startsWith("zh")) continue
+            val fileObj = attr.optJSONArray("files")?.optJSONObject(0) ?: continue
+            val fileId = fileObj.optInt("file_id", 0)
+            if (fileId <= 0) continue
+            val name = fileObj.optString("file_name", "")
+            val release = attr.optString("release", name).ifBlank { name }
+            // 非机器翻译优先，评分/下载数仅作轻微加权
+            val score = (if (attr.optBoolean("ai_translated") || attr.optBoolean("machine_translated")) 20 else 0) -
+                minOf(attr.optInt("ratings", 0), 10) - minOf(attr.optInt("download_count", 0) / 100, 5)
+            if (score < bestScore) {
+                bestScore = score
+                bestFileId = fileId
+                bestLabel = release
+            }
+        }
+        if (bestFileId == null) {
+            Log.w(TAG, "OpenSubtitles 无可用中文字幕: $searchUrl，共${data.length()}条")
+            return null
+        }
+
+        val token = openSubtitlesToken() ?: return null
+        val dlBody = JSONObject()
+            .put("file_id", bestFileId)
+            .put("sub_format", "srt")
+            .toString()
+        val dlResp = post(
+            "$OPENSUBTITLES_BASE/download",
+            dlBody,
+            mapOf(
+                "Api-Key" to OPENSUBTITLES_API_KEY,
+                "Authorization" to "Bearer $token",
+                "Content-Type" to "application/json"
+            )
+        )
+        if (dlResp == null) {
+            osToken = null
+            return null
+        }
+        val link = runCatching { JSONObject(dlResp).optString("link") }
+            .getOrNull()?.takeIf { it.startsWith("http") }
+        if (link == null) {
+            Log.w(TAG, "OpenSubtitles 下载未返回链接: ${dlResp.take(200)}")
+            osToken = null
+            return null
+        }
+        val bytes = getBytes(link) ?: return null
+        val srtText = parseToSrt(bytes)
+        if (srtText == null) {
+            Log.w(TAG, "OpenSubtitles 字幕解析失败: fileId=$bestFileId")
+            return null
+        }
+        val file = File(subtitleDir(context), "${md5(contentKey)}.srt")
+        file.writeText(srtText, Charsets.UTF_8)
+        Log.d(TAG, "OpenSubtitles 字幕下载成功: fileId=$bestFileId label=$bestLabel -> ${file.name} (${file.length()} bytes)")
+        return Result(file, bestLabel)
+    }
+
+    /**
+     * 用 IMDb 官方 suggest 解析片名。免费、无 key、无配额。
+     * 片名需已清洗（去 |MULTI| 前缀、去括号年份）。年份用于挑最匹配的条目。
+     */
+    fun resolveImdb(cleanTitle: String, year: Int?): ImdbInfo? {
+        if (cleanTitle.isBlank()) return null
+        val slug = cleanTitle.lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "")
+        val first = slug.firstOrNull() ?: return null
+        val encoded = java.net.URLEncoder.encode(cleanTitle, "UTF-8")
+        val url = "$IMDB_SUGGEST/$first/$encoded.json"
+        val body = get(url) ?: return null
+        return try {
+            val arr = JSONObject(body).optJSONArray("d") ?: return null
+            var best: ImdbInfo? = null
+            var bestScore = Int.MAX_VALUE
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id", "")
+                if (!id.matches(Regex("tt\\d+"))) continue
+                val q = o.optString("q", "")
+                if (q != "feature" && q != "TV movie" && q != "TV series") continue
+                val title = o.optString("l", "")
+                if (title.isBlank()) continue
+                val y = if (o.has("y")) o.optInt("y") else null
+                val score = if (year != null && y != null) kotlin.math.abs(y - year) else 0
+                if (score < bestScore) {
+                    bestScore = score
+                    best = ImdbInfo(title, y, id)
+                }
+            }
+            best
+        } catch (t: Throwable) {
+            Log.w(TAG, "IMDb 解析失败: ${t.message}")
+            null
+        }
+    }
+
+    /**
+     * 查找并下载中文字幕。返回本地 .srt 文件；任何失败返回 null（调用方据此关闭字幕）。
+     * 顺序：缓存 → Assrt → OpenSubtitles fallback。
+     * @param contentKey 内容唯一标识（原始 URL / 频道名），用于缓存
+     * @param rawTitle 原始片名（可能含 |MULTI| 前缀、括号年份）
+     */
+    fun findChineseSubtitle(context: Context, contentKey: String, rawTitle: String): Result? {
+        // 命中本地缓存直接用，不消耗配额
+        val cached = cachedSubtitle(context, contentKey)
+        if (cached != null) {
+            Log.d(TAG, "字幕缓存命中: ${cached.name}")
+            return Result(cached, cached.name)
+        }
+
+        val (cleanTitle, year) = cleanTitleAndYear(rawTitle)
+        Log.d(TAG, "解析片名: raw=$rawTitle clean=$cleanTitle year=$year")
+
+        // 第一步：IMDb 拿到准确片名和 IMDb ID（免费），查不到就用清洗后的片名兜底
+        val imdb = resolveImdb(cleanTitle, year)
+        val queryTitle = imdb?.title ?: cleanTitle
+        val queryYear = imdb?.year ?: year
+        val query = if (queryYear != null) "$queryTitle $queryYear" else queryTitle
+        Log.d(TAG, "IMDb=${imdb?.imdbId} 查询词=$query")
+
+        // 第二步：Assrt 搜索（节流）
+        val fromAssrt = findAssrtSubtitle(context, contentKey, query)
+        if (fromAssrt != null) return fromAssrt
+
+        // 第三步：Assrt 无结果则回退 OpenSubtitles（用 IMDb ID 精确匹配）
+        Log.d(TAG, "Assrt 未命中，尝试 OpenSubtitles fallback")
+        return findOpenSubtitle(context, contentKey, imdb?.imdbId, queryTitle, queryYear)
+    }
+
+    /** Assrt 搜索/下载，失败返回 null */
+    private fun findAssrtSubtitle(context: Context, contentKey: String, query: String): Result? {
+        throttle()
+        val searchBody = get("$ASSRT_BASE/sub/search?token=$ASSRT_TOKEN&q=${encode(query)}&cnt=10", GB18030)
+        if (searchBody == null) {
+            Log.w(TAG, "Assrt 搜索请求失败: $query")
+            return null
+        }
+        val searchJson = runCatching { JSONObject(searchBody) }.getOrNull()
+        if (searchJson == null) {
+            Log.w(TAG, "Assrt 搜索响应解析失败: ${searchBody.take(200)}")
+            return null
+        }
+        // Assrt 业务错误（如配额超限 / invalid token）在 status != 0 时给出
+        val apiStatus = searchJson.optInt("status", 0)
+        if (apiStatus != 0) {
+            Log.w(TAG, "Assrt 搜索业务错误 status=$apiStatus msg=${searchJson.optString("message", "")} body=${searchBody.take(200)}")
+            return null
+        }
+        val subs = searchJson.optJSONObject("sub")?.optJSONArray("subs")
+        if (subs == null || subs.length() == 0) {
+            Log.w(TAG, "Assrt 无搜索结果: $query")
+            return null
+        }
+
+        // 选最优：优先 SRT，其次 ASS（已支持转换）+ 简体中文；排除网盘占位
+        var bestId: Int? = null
+        var bestLabel = ""
+        var bestScore = Int.MAX_VALUE
+        for (i in 0 until subs.length()) {
+            val o = subs.optJSONObject(i) ?: continue
+            val subtype = o.optString("subtype", "")
+            val isSrt = subtype.contains("srt", ignoreCase = true) || subtype.contains("subrip", ignoreCase = true)
+            val isAss = subtype.contains("ass", ignoreCase = true) || subtype.contains("ssa", ignoreCase = true)
+            if (!isSrt && !isAss) continue
+            val lang = o.optJSONObject("lang")?.optJSONObject("langlist")
+            val isChs = lang?.optBoolean("langchs", false) == true
+            val vote = o.optInt("vote_score", 0)
+            val down = o.optInt("down_count", 0)
+            val score = (if (isSrt) 0 else 30) + (if (isChs) 0 else 20) - minOf(vote, 10) - minOf(down / 100, 10)
+            if (score < bestScore) {
+                bestScore = score
+                bestId = o.optInt("id")
+                bestLabel = o.optString("native_name", "").ifBlank { o.optString("videoname", "") }
+            }
+        }
+        if (bestId == null) {
+            Log.w(TAG, "Assrt 未找到可用中文字幕(srt/ass): $query，共${subs.length()}条")
+            return null
+        }
+
+        // detail 拿直链（节流），下载
+        throttle()
+        val detailBody = get("$ASSRT_BASE/sub/detail?token=$ASSRT_TOKEN&id=$bestId", GB18030)
+        if (detailBody == null) {
+            Log.w(TAG, "Assrt detail 请求失败: id=$bestId")
+            return null
+        }
+        val downUrl = runCatching {
+            val arr = JSONObject(detailBody).optJSONObject("sub")?.optJSONArray("subs")
+            val first = arr?.optJSONObject(0)
+            first?.optString("url", "")?.replace("\\/", "/")
+        }.getOrNull()?.takeIf { it.startsWith("http") } ?: return null
+
+        val bytes = getBytes(downUrl) ?: return null
+        val srtText = parseToSrt(bytes)
+        if (srtText == null) {
+            Log.w(TAG, "字幕解析失败（zip/编码/格式不支持）: id=$bestId")
+            return null
+        }
+        val file = File(subtitleDir(context), "${md5(contentKey)}.srt")
+        file.writeText(srtText, Charsets.UTF_8)
+        Log.d(TAG, "Assrt 字幕下载成功: id=$bestId label=$bestLabel -> ${file.name} (${file.length()} bytes)")
+        return Result(file, bestLabel)
+    }
+
+    /** 返回本地缓存的字幕文件（存在、非空且是有效 SRT 文本才命中；旧版错误缓存的 zip 会自动失效重下） */
+    fun cachedSubtitle(context: Context, contentKey: String): File? {
+        val f = File(subtitleDir(context), "${md5(contentKey)}.srt")
+        if (!f.exists() || f.length() <= 40) return null
+        val head = try { f.readText(Charsets.UTF_8).take(200) } catch (_: Throwable) { return null }
+        // 有效 SRT 开头应是可选 BOM + 数字序号 + 时间轴 "-->"，排除 zip(PK)/ASS/HTML 等无效缓存
+        val valid = !head.startsWith("PK") &&
+            !head.contains("[Script Info]", ignoreCase = true) &&
+            head.contains("-->")
+        if (!valid) {
+            Log.w(TAG, "缓存字幕无效（旧格式），删除重下: ${f.name}")
+            f.delete()
+            return null
+        }
+        return f
+    }
+
+    private fun encode(s: String): String = java.net.URLEncoder.encode(s, "UTF-8")
+
+    /** 清洗片名：去 |MULTI| 前缀、提取尾部 (年份)，返回 (片名, 年份) */
+    private fun cleanTitleAndYear(raw: String): Pair<String, Int?> {
+        var t = raw.trim()
+        // 去 |XXX| 前缀（如 |MULTI|）
+        t = t.replace(Regex("^\\|[^^|]*\\|\\s*"), "").trim()
+        var year: Int? = null
+        val m = Regex("\\((\\d{4})\\)\\s*$").find(t)
+        if (m != null) {
+            year = m.groupValues[1].toIntOrNull()
+            t = t.substring(0, m.range.first).trim()
+        }
+        return t to year
+    }
+}

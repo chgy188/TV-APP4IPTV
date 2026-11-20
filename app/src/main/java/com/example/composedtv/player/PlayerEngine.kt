@@ -7,6 +7,7 @@ import android.os.Looper
 import android.util.Log
 import android.view.Surface
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaItem.SubtitleConfiguration
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -31,6 +32,7 @@ import com.example.composedtv.data.remote.ApiClient
 import com.example.composedtv.data.local.LocalFavoritesStore
 import com.example.composedtv.data.local.LocalFavorite
 import com.example.composedtv.data.VodProgressStore
+import com.example.composedtv.data.remote.OnlineSubtitleClient
 import com.example.composedtv.debug.DebugDiagnostics
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancel
@@ -39,10 +41,13 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.Locale
 import okhttp3.ConnectionPool
 import okhttp3.ConnectionSpec
 import okhttp3.OkHttpClient
 import okhttp3.TlsVersion
+import java.io.File
 import java.util.concurrent.TimeUnit
 
 /** 播放列表项 */
@@ -245,6 +250,14 @@ class PlayerEngine(private val context: Context) {
 
     /** 字幕偏好语言（外部本地文件播放时设置，如 ["zh","en"]）；null 表示不强制 */
     private var preferredTextLanguages: List<String>? = null
+
+    // ===== 在线中文字幕自动加载（点播无内嵌中/英字幕时，走 IMDb→Assrt 下载 SRT 外挂）=====
+    /** 自动字幕下载任务；切台/停播时取消，避免旧结果串扰新内容 */
+    private var autoSubtitleJob: Job? = null
+    /** 当前已挂到 MediaItem 上的外挂字幕本地文件，用于切台时清理与去重 */
+    private var attachedSubtitleFile: File? = null
+    /** 本轮是否允许自动字幕：用户手动选过字幕后不再自动干预（尊重用户选择） */
+    private var autoSubtitleEnabled = true
 
     /** 把设置抽屉里的值同步进 engine（PlaybackSettings 定义在 PlayerViewModel） */
     fun applyPlaybackSettings(s: com.example.composedtv.viewmodel.PlaybackSettings) {
@@ -559,6 +572,136 @@ class PlayerEngine(private val context: Context) {
         applyPreferredTextLanguages()
     }
 
+    /**
+     * 在线字幕自动加载入口：仅点播调用。
+     * 规则：内嵌已有中文字幕 → 用它，不干预；内嵌只有英文/无字幕 → 用 IMDb→Assrt
+     * 下载中文字幕，成功切换为外挂字幕，失败则关闭字幕。
+     */
+    private fun autoLoadOnlineSubtitle() {
+        autoSubtitleJob?.cancel()
+        autoSubtitleJob = null
+        if (isLiveStream || !autoSubtitleEnabled) return
+
+        val exo = player ?: return
+        val contentKey = currentPlayingUrl
+        val rawTitle = playlist.getOrNull(currentIndex)?.name.orEmpty()
+        if (contentKey.isBlank() || rawTitle.isBlank()) return
+
+        autoSubtitleJob = scope.launch(Dispatchers.IO) {
+            try {
+            // 1) 先看内嵌是否已有中文字幕：有则直接返回，不下载外挂
+            val tracks = withContext(Dispatchers.Main) { player?.currentTracks }
+            if (tracks != null && hasEmbeddedChinese(tracks)) {
+                Log.d(TAG, "自动字幕：已有内嵌中文字幕，跳过外挂")
+                return@launch
+            }
+
+            // 2) 内嵌无中文：优先查本地缓存，其次联网下载（IMDb→Assrt）
+            var local = OnlineSubtitleClient.cachedSubtitle(context, contentKey)
+            if (local == null) {
+                val result = OnlineSubtitleClient.findChineseSubtitle(context, contentKey, rawTitle)
+                if (result == null) {
+                    Log.d(TAG, "自动字幕：未找到在线中文字幕，关闭字幕")
+                    withContext(Dispatchers.Main) {
+                        disableSubtitles()
+                        showHint("未找到在线中文字幕")
+                    }
+                    return@launch
+                }
+                local = result.file
+            }
+
+            // 3) 挂载外挂字幕：切回主线程操作 player；期间若已切台/停播则放弃
+            withContext(Dispatchers.Main) {
+                if (_playerRef.value !== exo || currentPlayingUrl != contentKey || isLiveStream) return@withContext
+                attachExternalSubtitle(exo, local!!)
+            }
+            } catch (t: Throwable) {
+                Log.w(TAG, "自动字幕流程异常: ${t.message}", t)
+            }
+        }
+    }
+
+    /** 是否存在内嵌的中文字幕轨（英文轨不算，需要外挂中文补位） */
+    private fun hasEmbeddedChinese(tracks: Tracks): Boolean {
+        for (group in tracks.groups) {
+            if (group.type != C.TRACK_TYPE_TEXT) continue
+            for (i in 0 until group.length) {
+                val fmt = group.getTrackFormat(i)
+                val lang = (fmt.language ?: "").lowercase(Locale.US)
+                val label = (fmt.label ?: "").lowercase(Locale.US)
+                if (lang.startsWith("zh") || lang == "chi" || lang == "cmn" ||
+                    label.contains("中文") || label.contains("简体") || label.contains("繁体") ||
+                    label.contains("chinese")
+                ) return true
+            }
+        }
+        return false
+    }
+
+    /** 关闭所有字幕（在线字幕下载失败时调用） */
+    private fun disableSubtitles() {
+        val exo = player ?: return
+        exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            .build()
+        Log.d(TAG, "自动字幕：关闭字幕")
+    }
+
+    /** 外挂中文字幕轨的唯一标记，便于在多条字幕轨中精确定位并强制选中 */
+    private val ONLINE_SUB_LABEL = "在线中文字幕"
+
+    /** 把本地 SRT 作为外挂字幕挂到当前播放器，并强制选中它（保留当前播放进度） */
+    private fun attachExternalSubtitle(exo: ExoPlayer, file: File) {
+        val currentPos = exo.currentPosition
+        val playing = exo.playWhenReady
+        val subConfig = SubtitleConfiguration.Builder(android.net.Uri.fromFile(file))
+            .setMimeType(MimeTypes.APPLICATION_SUBRIP)
+            .setLanguage("zh")
+            .setLabel(ONLINE_SUB_LABEL)
+            .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+            .build()
+        val oldItem = exo.currentMediaItem ?: run {
+            Log.w(TAG, "自动字幕：无当前 MediaItem，跳过挂载")
+            return
+        }
+        val newItem = oldItem.buildUpon()
+            .setSubtitleConfigurations(listOf(subConfig))
+            .build()
+        attachedSubtitleFile = file
+        exo.setMediaItem(newItem, currentPos)
+        exo.playWhenReady = playing
+        Log.d(TAG, "自动字幕：外挂字幕已挂载 ${file.name} pos=$currentPos")
+        showHint("已加载在线中文字幕")
+
+        // setMediaItem 是异步准备：等到字幕轨加载出来后，用 override 精确选中外挂中文轨，
+        // 并禁用其余内嵌文字轨。仅靠 preferredTextLanguages 在多条字幕轨时可能选中内嵌英文轨。
+        var done = false
+        exo.addListener(object : Player.Listener {
+            override fun onTracksChanged(tracks: Tracks) {
+                if (done || _playerRef.value !== exo) return
+                for (group in tracks.groups) {
+                    if (group.type != C.TRACK_TYPE_TEXT) continue
+                    for (i in 0 until group.length) {
+                        val f = group.getTrackFormat(i)
+                        if (ONLINE_SUB_LABEL.equals(f.label, ignoreCase = true) ||
+                            file.name.equals(f.label, ignoreCase = true)
+                        ) {
+                            done = true
+                            exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                                .addOverride(TrackSelectionOverride(group.mediaTrackGroup, i))
+                                .build()
+                            Log.d(TAG, "自动字幕：已强制选中外挂中文轨 lang=${f.language} label=${f.label}")
+                            exo.removeListener(this)
+                            return
+                        }
+                    }
+                }
+            }
+        })
+    }
+
     /** 读取当前播放器的字幕轨列表（仅 text 类型） */
     fun getSubtitleTracks(): List<SubtitleOption> {
         val player = playerFlow.value ?: return emptyList()
@@ -583,6 +726,10 @@ class PlayerEngine(private val context: Context) {
 
     /** 选择字幕：传 null 关闭字幕；否则按该轨语言启用，并记忆为后续播放器的偏好 */
     fun selectSubtitle(option: SubtitleOption?) {
+        // 用户手动选过字幕后，本轮不再自动下载/切换外挂字幕，尊重用户选择
+        autoSubtitleEnabled = false
+        autoSubtitleJob?.cancel()
+        autoSubtitleJob = null
         val player = playerFlow.value ?: return
         val params = player.trackSelectionParameters.buildUpon()
         if (option == null) {
@@ -631,6 +778,11 @@ class PlayerEngine(private val context: Context) {
 
     private fun playCurrent(ignoreLastMode: Boolean = false, proxyFirst: Boolean = false) {
         if (playlist.isEmpty()) return
+        // 切台/重载：取消上一内容的自动字幕任务并重置状态，避免旧字幕串到新频道
+        autoSubtitleJob?.cancel()
+        autoSubtitleJob = null
+        attachedSubtitleFile = null
+        autoSubtitleEnabled = true
         // 切台/重载前先保存上一个点播源进度：仅靠 5s 周期最多会丢 5 秒；
         // 此处 currentPlayingUrl 尚未被新频道覆盖，保存的正是旧内容。
         saveVodProgressNow()
@@ -1680,6 +1832,10 @@ class PlayerEngine(private val context: Context) {
             // 显式触发一次直播/点播二次校正：候选在 READY 后才 onRaceWin，新监听器不会重放
             // STATE_READY，故 HLS 点播型必须在此主动校正，否则断点续播/保存会被漏掉。
             refineLiveFromPlayer(winExo, currentPlayingUrl)
+            // 点播：内嵌无中/英字幕时自动走 IMDb→Assrt 下载并挂外挂字幕
+            if (!isLiveStream) {
+                autoLoadOnlineSubtitle()
+            }
         }
         raceCandidates = emptyList()
         updateState(isLoading = false, isPlaying = true, error = null, usingProxy = winner.attempt == "proxy", loadMode = null, loadTimeoutMs = 0, loadRemainMs = 0)
@@ -2215,6 +2371,8 @@ class PlayerEngine(private val context: Context) {
     fun stopPlayback() {
         // 同 release()：resetRace() 会清空 player，保存必须在此之前
         saveVodProgressNow()
+        autoSubtitleJob?.cancel()
+        autoSubtitleJob = null
         bufferSamplerJob?.cancel()
         bufferSamplerJob = null
         stopAttemptTimeout()
@@ -2237,6 +2395,8 @@ class PlayerEngine(private val context: Context) {
         // 必须在 resetRace() 之前保存：resetRace() 内的 releaseCurrentPlayer() 会清空
         // _playerRef，之后再读 currentPosition 恒为 0（旧实现即因此从未保存成功）。
         saveVodProgressNow()
+        autoSubtitleJob?.cancel()
+        autoSubtitleJob = null
         stopAttemptTimeout()
         resetRace()
         stopAvSyncWatcher()
