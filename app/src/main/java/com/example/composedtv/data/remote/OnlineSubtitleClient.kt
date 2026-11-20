@@ -16,16 +16,15 @@ import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
 
 /**
- * 在线中文字幕客户端：IMDb 解析片名 → Assrt 搜索/下载，失败后回退 OpenSubtitles。
+ * 在线中文字幕客户端：IMDb 解析片名 → 优先 OpenSubtitles，失败回退 Assrt。
  *
  * 流程（供 PlayerEngine 在点播且无内嵌中文字幕时调用）：
- * 1. [resolveImdb]：IMDb 官方 suggest（免费、无配额）把片名/年份解析成准确片名和 IMDb ID，
- *    消除 M3U 里 |MULTI| 前缀与直译片名带来的歧义。
- * 2. Assrt：用「准确片名 年份」搜索中文字幕，detail 拿直链下载，支持 ZIP/ASS/SRT。
- * 3. OpenSubtitles：Assrt 无结果时，用 IMDb ID + zh-CN 搜索并下载 SRT。
+ * 1. [resolveImdb]：IMDb 官方 suggest（免费、无配额）把片名/年份解析成准确片名和 IMDb ID。
+ * 2. OpenSubtitles：用 IMDb ID + zh-CN 搜索，命中才下载 SRT（消耗每日下载额度）。
+ * 3. Assrt：OpenSubtitles 未命中或额度不足时使用，支持 ZIP/ASS/SRT。
  *
- * 配额：Assrt 约 5 次/分钟，内部做 12 秒节流；OpenSubtitles 登录限流 1 次/秒，
- * 下载约 20 次/天，仅在 Assrt 失败时才用。下载结果缓存在 filesDir/online_subtitles/。
+ * 配额：OpenSubtitles 约 20 次下载/天，耗尽后当日跳过并通过 [consumeHint] 提示 UI；
+ * Assrt 约 5 次/分钟，内部做 12 秒节流，网络异常快速失败。结果缓存在 filesDir/online_subtitles/。
  */
 object OnlineSubtitleClient {
     private const val TAG = "OnlineSubtitle"
@@ -49,20 +48,64 @@ object OnlineSubtitleClient {
     private const val MIN_REQUEST_INTERVAL_MS = 12_000L
     @Volatile private var lastAssrtRequestAt = 0L
 
+    /** Assrt 连续网络失败后短暂跳过，避免关闭 CFclient 后每部片都等 1 分钟 */
+    private const val ASSRT_SKIP_MS = 5 * 60_000L
+    @Volatile private var assrtSkipUntil = 0L
+
     /** OpenSubtitles 登录限流 1 次/秒，token 进程内缓存 */
     private const val OS_LOGIN_INTERVAL_MS = 1_200L
     @Volatile private var lastOsLoginAt = 0L
     @Volatile private var osToken: String? = null
 
+    /** OpenSubtitles 命中率更高且不依赖 CFclient，优先用；额度耗尽后当日跳过 */
+    private const val PREFER_OPENSUBTITLES_FIRST = true
+    private const val OS_QUOTA_SKIP_MS = 24 * 60 * 60_000L
+    @Volatile private var osQuotaSkipUntil = 0L
+
+    /** 需要显示在播放 UI 的提示（额度不足/被限流等），由 PlayerEngine 取走消费 */
+    @Volatile private var pendingHint: String? = null
+
+    fun consumeHint(): String? {
+        val hint = pendingHint
+        pendingHint = null
+        return hint
+    }
+
+    fun osAvailable(): Boolean = System.currentTimeMillis() >= osQuotaSkipUntil
+
+    private fun isQuotaError(code: Int, body: String): Boolean =
+        code == 403 || code == 429 || body.contains("quota", ignoreCase = true) ||
+            body.contains("limit", ignoreCase = true) || body.contains("额度", ignoreCase = true)
+
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
+    /** 通用客户端：OpenSubtitles 在弱网下较慢，给足 callTimeout 上限 */
     private val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
+            .callTimeout(90, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
+    }
+
+    /** Assrt 专用：快速失败，直连被重置时最多等 12 秒就切 OpenSubtitles */
+    private val assrtClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .callTimeout(12, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
+
+    private fun assrtAvailable(): Boolean = System.currentTimeMillis() >= assrtSkipUntil
+
+    private fun markAssrtUnavailable() {
+        assrtSkipUntil = System.currentTimeMillis() + ASSRT_SKIP_MS
+        Log.w(TAG, "Assrt 网络不可用，未来 5 分钟跳过，直接走 OpenSubtitles")
     }
 
     /** IMDb 解析结果 */
@@ -81,15 +124,17 @@ object OnlineSubtitleClient {
     private fun get(
         url: String,
         charset: Charset = Charsets.UTF_8,
-        headers: Map<String, String> = emptyMap()
+        headers: Map<String, String> = emptyMap(),
+        fast: Boolean = false
     ): String? {
         val builder = Request.Builder()
             .url(url)
             .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36")
         headers.forEach { (k, v) -> builder.header(k, v) }
         val req = builder.get().build()
+        val httpClient = if (fast) assrtClient else client
         return try {
-            client.newCall(req).execute().use { resp ->
+            httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     Log.w(TAG, "GET 失败 ${resp.code}: $url")
                     return null
@@ -103,8 +148,10 @@ object OnlineSubtitleClient {
         }
     }
 
-    /** 统一 JSON POST，供 OpenSubtitles 登录/下载使用 */
-    private fun post(url: String, json: String, headers: Map<String, String>): String? {
+    /** POST 原始响应：下载接口需要看 403/429 判断额度问题 */
+    private data class RawResponse(val code: Int, val body: String)
+
+    private fun postRaw(url: String, json: String, headers: Map<String, String>): RawResponse? {
         val builder = Request.Builder()
             .url(url)
             .header("User-Agent", OS_USER_AGENT)
@@ -113,12 +160,7 @@ object OnlineSubtitleClient {
         val req = builder.post(json.toRequestBody(JSON_MEDIA)).build()
         return try {
             client.newCall(req).execute().use { resp ->
-                val body = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    Log.w(TAG, "POST 失败 ${resp.code}: ${body.take(200)} url=$url")
-                    return null
-                }
-                body
+                RawResponse(resp.code, resp.body?.string().orEmpty())
             }
         } catch (t: Throwable) {
             Log.w(TAG, "POST 异常: ${t.message} url=$url")
@@ -126,15 +168,26 @@ object OnlineSubtitleClient {
         }
     }
 
+    /** 统一 JSON POST，供 OpenSubtitles 登录使用 */
+    private fun post(url: String, json: String, headers: Map<String, String>): String? {
+        val raw = postRaw(url, json, headers) ?: return null
+        if (raw.code !in 200..299) {
+            Log.w(TAG, "POST 失败 ${raw.code}: ${raw.body.take(200)} url=$url")
+            return null
+        }
+        return raw.body
+    }
+
     /** 下载字节流（字幕可能是 zip 二进制，必须按字节读取） */
-    private fun getBytes(url: String): ByteArray? {
+    private fun getBytes(url: String, fast: Boolean = false): ByteArray? {
         val req = Request.Builder()
             .url(url)
             .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36")
             .get()
             .build()
+        val httpClient = if (fast) assrtClient else client
         return try {
-            client.newCall(req).execute().use { resp ->
+            httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     Log.w(TAG, "字幕下载失败 ${resp.code}: $url")
                     return null
@@ -283,7 +336,7 @@ object OnlineSubtitleClient {
         return token
     }
 
-    /** OpenSubtitles 回退：IMDb ID + zh-CN 搜索并下载 SRT */
+    /** OpenSubtitles：IMDb ID + zh-CN 搜索并下载 SRT */
     private fun findOpenSubtitle(
         context: Context,
         contentKey: String,
@@ -291,6 +344,10 @@ object OnlineSubtitleClient {
         queryTitle: String,
         queryYear: Int?
     ): Result? {
+        if (!osAvailable()) {
+            Log.d(TAG, "OpenSubtitles 今日额度已用完，跳过")
+            return null
+        }
         val searchUrl = if (!imdbId.isNullOrBlank()) {
             "$OPENSUBTITLES_BASE/subtitles?imdb_id=${imdbId.removePrefix("tt")}&languages=zh-CN"
         } else {
@@ -341,7 +398,7 @@ object OnlineSubtitleClient {
             .put("file_id", bestFileId)
             .put("sub_format", "srt")
             .toString()
-        val dlResp = post(
+        val dlRaw = postRaw(
             "$OPENSUBTITLES_BASE/download",
             dlBody,
             mapOf(
@@ -350,10 +407,20 @@ object OnlineSubtitleClient {
                 "Content-Type" to "application/json"
             )
         )
-        if (dlResp == null) {
+        if (dlRaw == null) {
             osToken = null
             return null
         }
+        if (dlRaw.code !in 200..299) {
+            osToken = null
+            if (isQuotaError(dlRaw.code, dlRaw.body)) {
+                osQuotaSkipUntil = System.currentTimeMillis() + OS_QUOTA_SKIP_MS
+                pendingHint = "OpenSubtitles 下载额度已用完，已改用其他字幕源"
+                Log.w(TAG, "OpenSubtitles 额度问题 ${dlRaw.code}: ${dlRaw.body.take(200)}")
+            }
+            return null
+        }
+        val dlResp = dlRaw.body
         val link = runCatching { JSONObject(dlResp).optString("link") }
             .getOrNull()?.takeIf { it.startsWith("http") }
         if (link == null) {
@@ -369,7 +436,14 @@ object OnlineSubtitleClient {
         }
         val file = File(subtitleDir(context), "${md5(contentKey)}.srt")
         file.writeText(srtText, Charsets.UTF_8)
-        Log.d(TAG, "OpenSubtitles 字幕下载成功: fileId=$bestFileId label=$bestLabel -> ${file.name} (${file.length()} bytes)")
+        val remaining = runCatching { JSONObject(dlResp).optInt("remaining", -1) }.getOrDefault(-1)
+        if (remaining == 0) {
+            osQuotaSkipUntil = System.currentTimeMillis() + OS_QUOTA_SKIP_MS
+            pendingHint = "OpenSubtitles 今日额度已用完，后续将使用其他字幕源"
+        } else if (remaining in 1..2) {
+            pendingHint = "OpenSubtitles 今日额度仅剩 $remaining 次"
+        }
+        Log.d(TAG, "OpenSubtitles 字幕下载成功: fileId=$bestFileId label=$bestLabel remaining=$remaining -> ${file.name} (${file.length()} bytes)")
         return Result(file, bestLabel)
     }
 
@@ -434,20 +508,32 @@ object OnlineSubtitleClient {
         val query = if (queryYear != null) "$queryTitle $queryYear" else queryTitle
         Log.d(TAG, "IMDb=${imdb?.imdbId} 查询词=$query")
 
-        // 第二步：Assrt 搜索（节流）
-        val fromAssrt = findAssrtSubtitle(context, contentKey, query)
-        if (fromAssrt != null) return fromAssrt
-
-        // 第三步：Assrt 无结果则回退 OpenSubtitles（用 IMDb ID 精确匹配）
-        Log.d(TAG, "Assrt 未命中，尝试 OpenSubtitles fallback")
-        return findOpenSubtitle(context, contentKey, imdb?.imdbId, queryTitle, queryYear)
+        // 第二步/第三步：默认优先 OpenSubtitles（命中率高、不依赖 CFclient），
+        // 仅在未命中/额度不足时才走 Assrt；搜索本身免费，只有下载才扣额度。
+        return if (PREFER_OPENSUBTITLES_FIRST) {
+            findOpenSubtitle(context, contentKey, imdb?.imdbId, queryTitle, queryYear)
+                ?: run {
+                    Log.d(TAG, "OpenSubtitles 未命中，尝试 Assrt")
+                    findAssrtSubtitle(context, contentKey, query)
+                }
+        } else {
+            findAssrtSubtitle(context, contentKey, query) ?: run {
+                Log.d(TAG, "Assrt 未命中，尝试 OpenSubtitles")
+                findOpenSubtitle(context, contentKey, imdb?.imdbId, queryTitle, queryYear)
+            }
+        }
     }
 
     /** Assrt 搜索/下载，失败返回 null */
     private fun findAssrtSubtitle(context: Context, contentKey: String, query: String): Result? {
+        if (!assrtAvailable()) {
+            Log.d(TAG, "Assrt 处于网络失败跳过窗口，直接回退")
+            return null
+        }
         throttle()
-        val searchBody = get("$ASSRT_BASE/sub/search?token=$ASSRT_TOKEN&q=${encode(query)}&cnt=10", GB18030)
+        val searchBody = get("$ASSRT_BASE/sub/search?token=$ASSRT_TOKEN&q=${encode(query)}&cnt=10", GB18030, fast = true)
         if (searchBody == null) {
+            markAssrtUnavailable()
             Log.w(TAG, "Assrt 搜索请求失败: $query")
             return null
         }
@@ -459,7 +545,12 @@ object OnlineSubtitleClient {
         // Assrt 业务错误（如配额超限 / invalid token）在 status != 0 时给出
         val apiStatus = searchJson.optInt("status", 0)
         if (apiStatus != 0) {
-            Log.w(TAG, "Assrt 搜索业务错误 status=$apiStatus msg=${searchJson.optString("message", "")} body=${searchBody.take(200)}")
+            val msg = searchJson.optString("message", "")
+            if (isQuotaError(0, msg)) {
+                pendingHint = "Assrt 配额不足或请求过于频繁，已尝试其他字幕源"
+                markAssrtUnavailable()
+            }
+            Log.w(TAG, "Assrt 搜索业务错误 status=$apiStatus msg=$msg body=${searchBody.take(200)}")
             return null
         }
         val subs = searchJson.optJSONObject("sub")?.optJSONArray("subs")
@@ -496,8 +587,9 @@ object OnlineSubtitleClient {
 
         // detail 拿直链（节流），下载
         throttle()
-        val detailBody = get("$ASSRT_BASE/sub/detail?token=$ASSRT_TOKEN&id=$bestId", GB18030)
+        val detailBody = get("$ASSRT_BASE/sub/detail?token=$ASSRT_TOKEN&id=$bestId", GB18030, fast = true)
         if (detailBody == null) {
+            markAssrtUnavailable()
             Log.w(TAG, "Assrt detail 请求失败: id=$bestId")
             return null
         }
@@ -507,7 +599,10 @@ object OnlineSubtitleClient {
             first?.optString("url", "")?.replace("\\/", "/")
         }.getOrNull()?.takeIf { it.startsWith("http") } ?: return null
 
-        val bytes = getBytes(downUrl) ?: return null
+        val bytes = getBytes(downUrl, fast = true) ?: run {
+            markAssrtUnavailable()
+            return null
+        }
         val srtText = parseToSrt(bytes)
         if (srtText == null) {
             Log.w(TAG, "字幕解析失败（zip/编码/格式不支持）: id=$bestId")

@@ -574,8 +574,8 @@ class PlayerEngine(private val context: Context) {
 
     /**
      * 在线字幕自动加载入口：仅点播调用。
-     * 规则：内嵌已有中文字幕 → 用它，不干预；内嵌只有英文/无字幕 → 用 IMDb→Assrt
-     * 下载中文字幕，成功切换为外挂字幕，失败则关闭字幕。
+     * 规则：内嵌已有中文字幕 → 用它，不干预；内嵌只有英文/无字幕 → IMDb 解析后
+     * 优先 OpenSubtitles、失败回退 Assrt；成功挂外挂，失败关闭字幕并提示额度等原因。
      */
     private fun autoLoadOnlineSubtitle() {
         autoSubtitleJob?.cancel()
@@ -596,15 +596,17 @@ class PlayerEngine(private val context: Context) {
                 return@launch
             }
 
-            // 2) 内嵌无中文：优先查本地缓存，其次联网下载（IMDb→Assrt）
+            // 2) 内嵌无中文：优先查本地缓存，其次联网下载（IMDb→OpenSubtitles→Assrt）
             var local = OnlineSubtitleClient.cachedSubtitle(context, contentKey)
+            var quotaHint: String? = null
             if (local == null) {
                 val result = OnlineSubtitleClient.findChineseSubtitle(context, contentKey, rawTitle)
+                quotaHint = OnlineSubtitleClient.consumeHint()
                 if (result == null) {
-                    Log.d(TAG, "自动字幕：未找到在线中文字幕，关闭字幕")
+                    Log.d(TAG, "自动字幕：未找到在线中文字幕，关闭字幕 hint=$quotaHint")
                     withContext(Dispatchers.Main) {
                         disableSubtitles()
-                        showHint("未找到在线中文字幕")
+                        showHint(quotaHint ?: "未找到在线中文字幕")
                     }
                     return@launch
                 }
@@ -614,7 +616,7 @@ class PlayerEngine(private val context: Context) {
             // 3) 挂载外挂字幕：切回主线程操作 player；期间若已切台/停播则放弃
             withContext(Dispatchers.Main) {
                 if (_playerRef.value !== exo || currentPlayingUrl != contentKey || isLiveStream) return@withContext
-                attachExternalSubtitle(exo, local!!)
+                attachExternalSubtitle(exo, local!!, quotaHint)
             }
             } catch (t: Throwable) {
                 Log.w(TAG, "自动字幕流程异常: ${t.message}", t)
@@ -652,7 +654,7 @@ class PlayerEngine(private val context: Context) {
     private val ONLINE_SUB_LABEL = "在线中文字幕"
 
     /** 把本地 SRT 作为外挂字幕挂到当前播放器，并强制选中它（保留当前播放进度） */
-    private fun attachExternalSubtitle(exo: ExoPlayer, file: File) {
+    private fun attachExternalSubtitle(exo: ExoPlayer, file: File, hint: String? = null) {
         val currentPos = exo.currentPosition
         val playing = exo.playWhenReady
         val subConfig = SubtitleConfiguration.Builder(android.net.Uri.fromFile(file))
@@ -672,7 +674,7 @@ class PlayerEngine(private val context: Context) {
         exo.setMediaItem(newItem, currentPos)
         exo.playWhenReady = playing
         Log.d(TAG, "自动字幕：外挂字幕已挂载 ${file.name} pos=$currentPos")
-        showHint("已加载在线中文字幕")
+        showHint(if (hint.isNullOrBlank()) "已加载在线中文字幕" else "已加载在线中文字幕（$hint）")
 
         // setMediaItem 是异步准备：等到字幕轨加载出来后，用 override 精确选中外挂中文轨，
         // 并禁用其余内嵌文字轨。仅靠 preferredTextLanguages 在多条字幕轨时可能选中内嵌英文轨。
@@ -1669,7 +1671,6 @@ class PlayerEngine(private val context: Context) {
         connStatsJob = scope.launch {
             while (true) {
                 delay(1_000)
-                if (raceDecided) break
                 val total = maxOf(
                     MkvCuesPatchDataSource.liveBytes - liveBaseline,
                     lastTotalBytes
@@ -1678,6 +1679,14 @@ class PlayerEngine(private val context: Context) {
                 val kbps = ((total - prevBytes) * 8 / 1000).toInt()
                 prevBytes = total
                 DebugDiagnostics.setConnInfo(kbps, total / 1_000_000f, _state.value.currentLoadUrl)
+                updateState(loadSpeedRealKbps = kbps, totalBytesLoadedMB = total / 1_000_000f)
+
+                // 起播竞速结束后继续采样真实速率，但不再做候选切换/重载看门狗。
+                // 否则 HUD 会永远停在起播瞬间的 0 Kb/s，而已下载字节还停在几 MB。
+                if (raceDecided) {
+                    stallSeconds = 0
+                    continue
+                }
                 val loadingNow = _state.value.isLoading
                 val elapsed = System.currentTimeMillis() - attemptStartedAt
                 if (loadingNow && kbps <= 0 && elapsed > 10_000L) {
@@ -1715,7 +1724,6 @@ class PlayerEngine(private val context: Context) {
                 } else {
                     stallSeconds = 0
                 }
-                updateState(loadSpeedRealKbps = kbps, totalBytesLoadedMB = total / 1_000_000f)
             }
         }
     }
