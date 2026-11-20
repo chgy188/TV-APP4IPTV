@@ -151,34 +151,24 @@ private fun rememberImeState(): State<Boolean> {
     return imeState
 }
 
-/**
- * 点播（VOD）遥控按键映射：外部视频文件播放时启用控制条 / 续播记忆。
- * 左右键快退/快进、确定/空格暂停播放，其余按键（返回/菜单）仍交给直播逻辑处理。
- */
-private val VOD_SEEK_KEYS = setOf(
-    android.view.KeyEvent.KEYCODE_DPAD_LEFT,
-    android.view.KeyEvent.KEYCODE_MEDIA_REWIND,
-    android.view.KeyEvent.KEYCODE_DPAD_RIGHT,
-    android.view.KeyEvent.KEYCODE_MEDIA_FAST_FORWARD
-)
-private val VOD_SIDE_PANEL_KEYS = setOf(
-    android.view.KeyEvent.KEYCODE_DPAD_CENTER,
-    android.view.KeyEvent.KEYCODE_ENTER,
-    android.view.KeyEvent.KEYCODE_NUMPAD_ENTER
-)
-private val VOD_TOGGLE_PAUSE_KEYS = setOf(
-    android.view.KeyEvent.KEYCODE_SPACE,
-    android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
-)
+/** 点播快退/快进步长：15 秒（遥控器左右键、媒体键、控制条按钮、手机滑动共用） */
+private const val VOD_SEEK_MS = 15_000L
+
+/** 点播控制条按钮数：«15s / ⏸ / 15s» / 列表 / 收藏 / 字幕 / 重载 */
+private const val VOD_BUTTON_COUNT = 7
 
 /**
  * 全屏播放器界面
  *
- * 行为：
+ * 行为（直播）：
  * - 进入后立即开始播放初始频道（收藏第一个 / 游客默认）
  * - OK 键：切换左侧三排目录面板
  * - 上/下键：切换频道（面板关闭时）
- * - 返回键：先关闭面板，再双击退出
+ * - 返回键：先关闭面板，无面板时返回首页（首页再返回退出）
+ *
+ * 行为（点播）：上下键不切台、下键弹控制条、返回键暂停并弹节目栏、
+ * OK 键暂停并弹控制条、左右键 ±15 秒；控制条聚焦期间所有方向键与确认键
+ * 只在控制条内部作用（详见 handleVodRemoteKey）。
  */
 @Composable
 fun PlayerScreen(
@@ -268,7 +258,7 @@ fun PlayerScreen(
     val isVod = externalUri != null || !playerState.isLive
     var vodControlsVisible by remember { mutableStateOf(true) }
     var vodControlsAutoHideKey by remember { mutableStateOf(0) }
-    /** 控制条按钮焦点索引：null=无按钮聚焦，0..6 对应 «10s / ⏸ / 10s» / 列表 / 收藏 / 字幕 / 重载 */
+    /** 控制条按钮焦点索引：null=无按钮聚焦，0..6 对应 «15s / ⏸ / 15s» / 列表 / 收藏 / 字幕 / 重载 */
     var vodButtonFocusIndex by remember { mutableStateOf<Int?>(null) }
     var vodPosition by remember { mutableStateOf(0L) }
     var vodDuration by remember { mutableStateOf(0L) }
@@ -312,6 +302,129 @@ fun PlayerScreen(
             }
             else -> return false
         }
+    }
+
+    /**
+     * 点播（VOD）遥控器按键映射，与直播切台逻辑完全隔离：
+     * - 上键：不切台（仅重置控制条自动隐藏计时）
+     * - 下键：弹出控制条并聚焦快退按钮
+     * - 返回键：节目栏打开时关闭并恢复播放；控制条显示时只隐藏控制条；
+     *   播放中（无面板无控制条）一次返回即停止播放回退首页（与直播退出一致）
+     * - OK 键：播放中暂停并弹出节目栏（不弹控制条）；控制条已聚焦时激活当前按钮
+     * - 左右键：快退/快进 15 秒并弹出控制条；控制条已聚焦时移动焦点
+     * - 控制条聚焦期间：所有方向键与确认键都只在控制条内部作用
+     * 返回 true 表示已消费该按键。
+     */
+    fun handleVodRemoteKey(event: androidx.compose.ui.input.key.KeyEvent): Boolean {
+        if (event.type != KeyEventType.KeyDown) return false
+        val key = event.key.nativeKeyCode
+        // 节目栏已打开：一次返回即关闭面板并恢复播放，不依赖 BackHandler
+        //（避免被面板内焦点项的 onKeyEvent 吞掉导致需要按两次）
+        if (uiState.sidePanelVisible) {
+            if (key == KeyEvent.KEYCODE_BACK) {
+                vm.hideSidePanel()
+                return true
+            }
+            return false
+        }
+        // 设置抽屉打开时交由抽屉内焦点项处理
+        if (uiState.settingsVisible) return false
+        val inControlFocus = vodControlsVisible && vodButtonFocusIndex != null
+
+        when (key) {
+            KeyEvent.KEYCODE_BACK -> {
+                if (vodControlsVisible) {
+                    // 控制条显示时：只隐藏控制条，不暂停、不退出
+                    vodControlsVisible = false
+                    vodButtonFocusIndex = null
+                } else {
+                    // 播放中（无节目单、无控制条）：一次返回即停止播放并回退首页，与直播退出逻辑一致
+                    engine.stopPlayback()
+                    onExit()
+                }
+                return true
+            }
+
+            KeyEvent.KEYCODE_DPAD_UP -> {
+                if (inControlFocus) {
+                    vodButtonFocusIndex = ((vodButtonFocusIndex!! - 1) + VOD_BUTTON_COUNT) % VOD_BUTTON_COUNT
+                }
+                // 未聚焦时上键不切台，仅重置自动隐藏计时
+                vodControlsAutoHideKey++
+                return true
+            }
+
+            KeyEvent.KEYCODE_DPAD_DOWN -> {
+                if (inControlFocus) {
+                    vodButtonFocusIndex = (vodButtonFocusIndex!! + 1) % VOD_BUTTON_COUNT
+                } else {
+                    // 下键：弹出控制条并聚焦首个按钮
+                    vodControlsVisible = true
+                    vodButtonFocusIndex = 0
+                }
+                vodControlsAutoHideKey++
+                return true
+            }
+
+            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                if (inControlFocus && key == KeyEvent.KEYCODE_DPAD_LEFT) {
+                    vodButtonFocusIndex = ((vodButtonFocusIndex!! - 1) + VOD_BUTTON_COUNT) % VOD_BUTTON_COUNT
+                } else {
+                    engine.seekBy(-VOD_SEEK_MS)
+                    vodControlsVisible = true
+                }
+                vodControlsAutoHideKey++
+                return true
+            }
+
+            KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                if (inControlFocus && key == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                    vodButtonFocusIndex = (vodButtonFocusIndex!! + 1) % VOD_BUTTON_COUNT
+                } else {
+                    engine.seekBy(VOD_SEEK_MS)
+                    vodControlsVisible = true
+                }
+                vodControlsAutoHideKey++
+                return true
+            }
+
+            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                if (inControlFocus) {
+                    when (vodButtonFocusIndex) {
+                        0 -> engine.seekBy(-VOD_SEEK_MS)
+                        1 -> engine.togglePause()
+                        2 -> engine.seekBy(VOD_SEEK_MS)
+                        3 -> {
+                            vodControlsVisible = false
+                            vodButtonFocusIndex = null
+                            val cur = engine.run { getCurrentPlaylist().getOrNull(getCurrentIndex()) }
+                            vm.toggleSidePanel(cur)
+                            return true
+                        }
+                        4 -> engine.toggleFavorite()
+                        5 -> openSubtitleChooser()
+                        6 -> engine.manualReload()
+                    }
+                } else {
+                    // 播放中未聚焦控制条：OK 暂停播放并弹出节目单，不弹控制条
+                    engine.pauseIfNotLive()
+                    vodControlsVisible = false
+                    vodButtonFocusIndex = null
+                    val cur = engine.run { getCurrentPlaylist().getOrNull(getCurrentIndex()) }
+                    vm.toggleSidePanel(cur)
+                }
+                vodControlsAutoHideKey++
+                return true
+            }
+
+            KeyEvent.KEYCODE_SPACE, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                engine.togglePause()
+                vodControlsVisible = true
+                vodControlsAutoHideKey++
+                return true
+            }
+        }
+        return false
     }
 
     // 焦点管理：确保播放器容器持有焦点，遥控器按键才能被正确接收
@@ -367,11 +480,13 @@ fun PlayerScreen(
     // VOD：播放中控制条自动隐藏（任意交互会重新显示）
     // 注意：isVod 必须在 key 中。开播时 isLive 默认为 true → isVod=false，
     // 控制条不渲染；等引擎识别为点播后 isVod 变 true，LaunchedEffect 必须重启才能启动 timer。
-    LaunchedEffect(isVod, vodControlsVisible, playerState.isPlaying, vodControlsAutoHideKey) {
-        if (isVod && vodControlsVisible && playerState.isPlaying) {
+    LaunchedEffect(
+        isVod, vodControlsVisible, playerState.isPlaying, vodControlsAutoHideKey, vodButtonFocusIndex
+    ) {
+        // 遥控器已进入控制条焦点导航时不自动隐藏，否则 TV 用户来不及在多个按钮间移动焦点。
+        if (isVod && vodControlsVisible && playerState.isPlaying && vodButtonFocusIndex == null) {
             delay(2500)
             vodControlsVisible = false
-            vodButtonFocusIndex = null
         }
     }
 
@@ -491,108 +606,9 @@ fun PlayerScreen(
                         openSubtitleChooser()
                         true
                     }
-                    // VOD 控制条按钮焦点导航（遥控器方向键 / 确定键）
-                    // 仅当侧边栏和设置抽屉都关闭时才拦截；否则让事件传给面板内焦点项
-                    !uiState.sidePanelVisible && !uiState.settingsVisible &&
-                    isVod && vodControlsVisible && vodButtonFocusIndex != null && event.type == KeyEventType.KeyDown -> {
-                        val key = event.key.nativeKeyCode
-                        val btnCount = 7 // «10s / ⏸ / 10s» / 列表 / 收藏 / 字幕 / 重载
-                        when (key) {
-                            KeyEvent.KEYCODE_DPAD_LEFT -> {
-                                vodButtonFocusIndex = ((vodButtonFocusIndex!! - 1) + btnCount) % btnCount
-                                vodControlsAutoHideKey++
-                                true
-                            }
-                            KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                                vodButtonFocusIndex = (vodButtonFocusIndex!! + 1) % btnCount
-                                vodControlsAutoHideKey++
-                                true
-                            }
-                            KeyEvent.KEYCODE_DPAD_UP -> {
-                                vodButtonFocusIndex = null
-                                vodControlsAutoHideKey++
-                                true
-                            }
-                            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
-                                when (vodButtonFocusIndex) {
-                                    0 -> engine.seekBy(-10_000)
-                                    1 -> engine.togglePause()
-                                    2 -> engine.seekBy(10_000)
-                                    3 -> {
-                                        vodControlsVisible = false
-                                        vodButtonFocusIndex = null
-                                        val cur = engine.run { getCurrentPlaylist().getOrNull(getCurrentIndex()) }
-                                        vm.toggleSidePanel(cur)
-                                    }
-                                    4 -> engine.toggleFavorite()
-                                    5 -> openSubtitleChooser()
-                                    // 点播没有直播的「右键重载」：控制条提供唯一手动重连入口，
-                                    // 保存当前进度并重起播（再按一次切换到代理优先）
-                                    6 -> engine.manualReload()
-                                }
-                                vodControlsVisible = true
-                                vodControlsAutoHideKey++
-                                true
-                            }
-                            KeyEvent.KEYCODE_DPAD_DOWN -> {
-                                // 下键在按钮已聚焦时不做导航（保持在当前按钮），但重置自动隐藏
-                                vodControlsAutoHideKey++
-                                true
-                            }
-                            KeyEvent.KEYCODE_BACK -> {
-                                vodButtonFocusIndex = null
-                                vodControlsAutoHideKey++
-                                true
-                            }
-                            else -> false
-                        }
-                    }
-                    !uiState.sidePanelVisible && !uiState.settingsVisible &&
-                    isVod && event.type == KeyEventType.KeyDown && event.key.nativeKeyCode in VOD_SEEK_KEYS -> {
-                        engine.seekBy(
-                            if (event.key.nativeKeyCode == KeyEvent.KEYCODE_DPAD_LEFT
-                                || event.key.nativeKeyCode == KeyEvent.KEYCODE_MEDIA_REWIND
-                            ) -10_000 else 10_000
-                        )
-                        vodControlsVisible = true
-                        vodControlsAutoHideKey++
-                        true
-                    }
-                    !uiState.sidePanelVisible && !uiState.settingsVisible &&
-                    isVod && event.type == KeyEventType.KeyDown && event.key.nativeKeyCode in VOD_SIDE_PANEL_KEYS -> {
-                        // OK/Enter：打开节目栏，暂停/恢复由 sidePanelVisible 的 LaunchedEffect 处理
-                        vodControlsVisible = true
-                        vodControlsAutoHideKey++
-                        val cur = engine.run { getCurrentPlaylist().getOrNull(getCurrentIndex()) }
-                        vm.toggleSidePanel(cur)
-                        true
-                    }
-                    // VOD 空格/媒体播放暂停键：仅切换暂停，不打开侧边栏
-                    !uiState.sidePanelVisible && !uiState.settingsVisible &&
-                    isVod && event.type == KeyEventType.KeyDown && event.key.nativeKeyCode in VOD_TOGGLE_PAUSE_KEYS -> {
-                        engine.togglePause()
-                        vodControlsVisible = true
-                        vodControlsAutoHideKey++
-                        true
-                    }
-                    // VOD 控制条可见但无按钮聚焦时：下键进入控制条、上键不做切台
-                    // 仅当侧边栏和设置抽屉都关闭时才拦截
-                    !uiState.sidePanelVisible && !uiState.settingsVisible &&
-                    isVod && vodControlsVisible && event.type == KeyEventType.KeyDown -> {
-                        when (event.key.nativeKeyCode) {
-                            KeyEvent.KEYCODE_DPAD_DOWN -> {
-                                vodButtonFocusIndex = 0
-                                vodControlsAutoHideKey++
-                                true
-                            }
-                            KeyEvent.KEYCODE_DPAD_UP -> {
-                                // 上键不切台，仅重置自动隐藏计时
-                                vodControlsAutoHideKey++
-                                true
-                            }
-                            else -> false
-                        }
-                    }
+                    // 点播（VOD）：独立按键映射，与直播切台完全隔离。
+                    // 未被消费的键（数字键 0 / MENU 等）继续落到下方 handlePlayerKeyEvent。
+                    isVod && handleVodRemoteKey(event) -> true
                     else -> handlePlayerKeyEvent(
                         event = event,
                         _playerState = playerState,
@@ -660,9 +676,34 @@ fun PlayerScreen(
                             vm.toggleSidePanel(cur)
                         }
                     },
-                    onSwipeUp = { if (!isVod) engine.playNext() },
-                    onSwipeDown = { if (!isVod) engine.playPrev() },
-                    onLongPress = { if (!isVod) engine.toggleFavorite() },
+                    onSwipeUp = {
+                        if (isVod) {
+                            // 点播：上划快进 15 秒（手机端无左右键时的快捷操作）
+                            engine.seekBy(VOD_SEEK_MS)
+                            vodControlsVisible = true
+                            vodControlsAutoHideKey++
+                        } else {
+                            engine.playNext()
+                        }
+                    },
+                    onSwipeDown = {
+                        if (isVod) {
+                            // 点播：下划快退 15 秒
+                            engine.seekBy(-VOD_SEEK_MS)
+                            vodControlsVisible = true
+                            vodControlsAutoHideKey++
+                        } else {
+                            engine.playPrev()
+                        }
+                    },
+                    onLongPress = {
+                        if (isVod) {
+                            // 手机端没有 MENU 键：点播时长按画面唤出设置抽屉
+                            vm.toggleSettingsDrawer()
+                        } else {
+                            engine.toggleFavorite()
+                        }
+                    },
                     onHorizontalDrag = { dx ->
                         // 点播：水平滑动快进/快退（手机手势）；整屏宽度对应整段时长
                         if (isVod && vodDuration > 0) {
@@ -898,19 +939,29 @@ fun PlayerScreen(
 
         // 底部遥控器操作说明（与信息条同显隐，避免常驻遮挡画面）
         if (playerState.showInfo && playerState.playlistSize > 0) {
-                RemoteHint(
-                    items = listOf(
+            RemoteHint(
+                items = if (isVod) {
+                    listOf(
+                        "←→" to "快退/快进15s",
+                        "↓" to "控制条",
+                        "OK" to "暂停+节目单",
+                        "返回" to "关节目单/退首页",
+                        "MENU" to "设置"
+                    )
+                } else {
+                    listOf(
                         "←" to "收藏",
                         "→" to "重载",
                         "↑↓" to "切台",
                         "确定" to "节目栏",
                         "MENU" to "设置",
-                        "返回" to "退出"
-                    ),
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(16.dp)
-                )
+                        "返回" to "首页"
+                    )
+                },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(16.dp)
+            )
         }
 
         // 面板打开时的遮罩：点击面板外空白区域关闭面板（绘制在 SidePanel 之下）
@@ -1173,6 +1224,32 @@ private fun handlePlayerKeyEvent(
 
     val keyCode = event.key.nativeKeyCode
 
+    // 点播模式：切台 / 收藏 / 重载 / 侧边栏 / 返回首页等直播按键一律不在此处理，
+    // 全部由 onPreviewKeyEvent 的 handleVodRemoteKey 接管，防止方向键或返回键穿透。
+    // 仅保留数字键 0（诊断 HUD）与 MENU（设置抽屉）两个通用键。
+    if (isVod) {
+        return when (keyCode) {
+            KeyEvent.KEYCODE_0 -> {
+                if (isSearchMode) false else {
+                    onToggleDiag()
+                    true
+                }
+            }
+            KeyEvent.KEYCODE_MENU -> {
+                vm.toggleSettingsDrawer()
+                true
+            }
+            KeyEvent.KEYCODE_BACK -> {
+                // 设置抽屉打开时返回键关闭抽屉；VOD 主界面的返回键已由 handleVodRemoteKey 消费
+                if (settingsVisible) {
+                    vm.hideSettingsDrawer()
+                    true
+                } else false
+            }
+            else -> false
+        }
+    }
+
     return when (keyCode) {
         // OK / 确定键
         KeyEvent.KEYCODE_DPAD_CENTER,
@@ -1248,7 +1325,7 @@ private fun handlePlayerKeyEvent(
             true
         }
 
-        // 返回键：先关面板；主播放界面（无面板）首次返回→停播，停播状态再返回→完全退出 APP
+        // 返回键：先关面板；主播放界面（无面板）返回一次→退到首页，首页再返回一次→退出 APP
         KeyEvent.KEYCODE_BACK -> {
             if (settingsVisible) {
                 vm.hideSettingsDrawer()
@@ -1256,13 +1333,9 @@ private fun handlePlayerKeyEvent(
             } else if (sidePanelVisible) {
                 vm.hideSidePanel()
                 true
-            } else if (_playerState.isPlaying) {
-                // 正在播放（直播或点播）：立即停播（释放解码器/资源，停留在当前界面）
-                engine.stopPlayback()
-                true
             } else {
-                // 已停播（或非播放态）：完全退出 APP
-                onExitApp()
+                // 不再停播：直接回到用户选择页，退出交由首页的返回键完成
+                _onExit()
                 true
             }
         }
@@ -1387,9 +1460,9 @@ private fun VodControlBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            CtlFocusButton("«10s", isFocused = focusedIndex == 0) { onSeekDelta(-10_000) }
+            CtlFocusButton("«15s", isFocused = focusedIndex == 0) { onSeekDelta(-VOD_SEEK_MS) }
             CtlFocusButton(if (isPlaying) "⏸" else "▶", isFocused = focusedIndex == 1) { onPlayPause() }
-            CtlFocusButton("10s»", isFocused = focusedIndex == 2) { onSeekDelta(10_000) }
+            CtlFocusButton("15s»", isFocused = focusedIndex == 2) { onSeekDelta(VOD_SEEK_MS) }
             CtlFocusButton("列表", isFocused = focusedIndex == 3) { onOpenPlaylist() }
             CtlFocusButton(if (isFavorite) "★" else "☆", isFocused = focusedIndex == 4) { onFavorite() }
             Spacer(Modifier.width(8.dp))
@@ -1432,7 +1505,7 @@ private fun CtlFocusButton(text: String, isFocused: Boolean = false, onClick: ()
                     true
                 } else false
             }
-            .padding(horizontal = 10.dp, vertical = 3.dp)
+            .padding(horizontal = 12.dp, vertical = 8.dp)
     ) {
         Text(
             text = text,

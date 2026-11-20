@@ -371,8 +371,21 @@ class PlayerViewModel(private val app: Application) : AndroidViewModel(app) {
     /** 正在等待定位到侧边栏的「当前播放频道」（显示侧边栏时临时持有，定位完成后清空） */
     private var pendingCurrentChannel: PlaylistItem? = null
 
+    /** 侧边栏数据当前所属的用户作用域（guest / u_xxx）。
+     *  身份切换（游客↔登录、换账号）时据此清空旧列表，避免 loadSidePanelSources 因
+     *  「已有列表」直接复用而把游客/上一账号的源带到新账号。 */
+    private var sidebarLoadedScope: String? = null
+
     /** 初始化：根据是否游客加载初始频道，并预热节目栏数据 */
     fun initialize(isGuest: Boolean) {
+        // 身份切换（游客↔登录、换账号）时清空上一身份的侧边栏缓存：
+        // 否则 loadSidePanelSources 会因「已有列表」直接复用，把游客/上一账号的源带进来。
+        val scope = ApiClient.storageScope
+        if (sidebarLoadedScope != null && sidebarLoadedScope != scope) {
+            Log.d(TAG, "initialize: 身份作用域变化 $sidebarLoadedScope -> $scope，清空侧边栏缓存")
+            _uiState.value = _uiState.value.copy(sidePanel = SidePanelData())
+        }
+        sidebarLoadedScope = scope
         // 每次进入播放界面都按「当前登录用户」重新读取，确保拿到该用户自己的设置
         _uiState.value = _uiState.value.copy(
             isGuest = isGuest,
@@ -759,6 +772,7 @@ class PlayerViewModel(private val app: Application) : AndroidViewModel(app) {
                         isLoadingChannels = _uiState.value.sidePanel.channels.isEmpty()
                     )
                 )
+                sidebarLoadedScope = ApiClient.storageScope
                 loadCategoriesForSource(prefSourceIdx)
             } catch (e: Exception) {
                 Log.e(TAG, "loadSidePanelSources failed", e)

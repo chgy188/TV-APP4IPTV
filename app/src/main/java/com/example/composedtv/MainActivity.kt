@@ -44,6 +44,8 @@ class MainActivity : ComponentActivity() {
     // 当前屏幕引用（在 Composable 中同步更新），用于 dispatchKeyEvent 判断是否处于 Player 界面
     private var currentScreenRef: Screen = Screen.UserSelection
     private var lastBackPressTime = 0L
+    // 是否由播放器返回到首页：为 true 时首页第一次返回即退出 APP
+    private var cameFromPlayer = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -61,9 +63,13 @@ class MainActivity : ComponentActivity() {
         // 捕获 Activity 引用，供下方 Compose 树（经 AppContent 间接渲染）回调退出 APP
         val self = this
 
-        // 双击返回退出（仅在播放器界面生效）
+        // 从播放器退回的首页：第一次返回即退出 APP；其他界面保留双击防误触
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (cameFromPlayer) {
+                    finishAffinity()
+                    return
+                }
                 val now = System.currentTimeMillis()
                 if (now - lastBackPressTime < 2000L) {
                     finishAffinity()
@@ -78,7 +84,12 @@ class MainActivity : ComponentActivity() {
             ComposedTVTheme {
                 AppContent(
                     viewModel = vm,
-                    onScreenChanged = { currentScreenRef = it },
+                    onScreenChanged = { screen ->
+                        val prev = currentScreenRef
+                        currentScreenRef = screen
+                        // 从播放器退回首页：标记来源，使首页的第一次返回即退出 APP
+                        cameFromPlayer = prev is Screen.Player && screen is Screen.UserSelection
+                    },
                     onExitApp = { self.finishAffinity() },
                     externalUri = externalUri
                 )
