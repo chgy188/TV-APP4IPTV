@@ -69,6 +69,21 @@ object OnlineSubtitleClient {
     private const val OS_QUOTA_SKIP_MS = 24 * 60 * 60_000L
     @Volatile private var osQuotaSkipUntil = 0L
 
+    /** 下载到无有效中文 cue 的字幕后，同一内容短期内不再重试，避免反复消耗额度 */
+    private const val INVALID_SUB_SKIP_MS = 12 * 60 * 60_000L
+    private val invalidSubKeys = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    private fun skipInvalidSub(contentKey: String): Boolean {
+        val until = invalidSubKeys[contentKey] ?: return false
+        if (System.currentTimeMillis() < until) return true
+        invalidSubKeys.remove(contentKey)
+        return false
+    }
+
+    private fun markInvalidSub(contentKey: String) {
+        invalidSubKeys[contentKey] = System.currentTimeMillis() + INVALID_SUB_SKIP_MS
+    }
+
     /** 需要显示在播放 UI 的提示（额度不足/被限流等），由 PlayerEngine 取走消费 */
     @Volatile private var pendingHint: String? = null
 
@@ -241,6 +256,33 @@ object OnlineSubtitleClient {
         }
     }
 
+    /** 统一 SRT 时间轴毫秒分隔符为逗号，兼容部分源站返回的点号格式 */
+    private fun normalizeSrtTiming(text: String): String =
+        text.lineSequence().map { line ->
+            if (line.contains("-->")) line.replace('.', ',') else line
+        }.joinToString("\n")
+
+    /** 是否有足量有效 cue 且含中文：排除空文件/机器占位/错误影片的字幕 */
+    private fun hasUsableCues(text: String): Boolean {
+        val cueCount = Regex("-->").findAll(text).count()
+        val hanCount = Regex("[\\u4e00-\\u9fff]").findAll(text).count()
+        return cueCount >= 5 && hanCount >= 10
+    }
+
+    /** 候选字幕片名是否与目标影片兼容：片名关键词命中、年份一致、排除剧集字幕 */
+    private fun titleCompatible(query: String, candidate: String): Boolean {
+        val qYear = Regex("\\b(?:19|20)\\d{2}\\b").find(query)?.value
+        val cYear = Regex("\\b(?:19|20)\\d{2}\\b").find(candidate)?.value
+        if (qYear != null && cYear != null && qYear != cYear) return false
+        val qWords = Regex("[A-Za-z]{3,}").findAll(query).map { it.value.lowercase(Locale.US) }.toList()
+        val cWords = Regex("[A-Za-z]{3,}").findAll(candidate).map { it.value.lowercase(Locale.US) }.toSet()
+        if (qWords.isNotEmpty() && !qWords.all { it in cWords }) return false
+        return !Regex(
+            "(?:\\bS\\d{1,2}\\b|season|episode|\\bE\\d{1,2}\\b)",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(candidate)
+    }
+
     /**
      * 把下载内容解析为 UTF-8 SRT 文本：
      * - ZIP（PK 魔数）：解压，优先取 .srt，其次 .ass/.ssa 转 SRT
@@ -281,9 +323,10 @@ object OnlineSubtitleClient {
         val text = rawText.removePrefix("\uFEFF").trim()
         if (text.contains("pan.baidu.com", ignoreCase = true) || text.length < 40) return null
         // ASS/SSA 需转成 SRT，ExoPlayer 不原生支持 ASS 文本轨
-        return if (ext == "ass" || ext == "ssa" || text.startsWith("[Script Info]", ignoreCase = true)) {
+        val srt = if (ext == "ass" || ext == "ssa" || text.startsWith("[Script Info]", ignoreCase = true)) {
             assToSrt(text)
         } else text
+        return srt?.let { normalizeSrtTiming(it) }
     }
 
     private fun decodeSubtitleBytes(bytes: ByteArray): String {
@@ -411,6 +454,7 @@ object OnlineSubtitleClient {
         var bestFileId: Int? = null
         var bestLabel = ""
         var bestScore = Int.MAX_VALUE
+        val queryWithYear = if (queryYear != null) "$queryTitle $queryYear" else queryTitle
         for (i in 0 until data.length()) {
             val attr = data.optJSONObject(i)?.optJSONObject("attributes") ?: continue
             val lang = attr.optString("language", "")
@@ -420,6 +464,14 @@ object OnlineSubtitleClient {
             if (fileId <= 0) continue
             val name = fileObj.optString("file_name", "")
             val release = attr.optString("release", name).ifBlank { name }
+            // 按片名/年份过滤，避免同名剧集或其他影片的字幕被误选
+            val feature = attr.optJSONObject("feature_details")
+            val featureTitle = feature?.optString("title", "").orEmpty()
+            val featureYear = feature?.optInt("year", 0) ?: 0
+            val candidate = if (featureTitle.isNotBlank()) {
+                if (featureYear > 0) "$featureTitle $featureYear" else featureTitle
+            } else release
+            if (!titleCompatible(queryWithYear, candidate)) continue
             // 非机器翻译优先，评分/下载数仅作轻微加权
             val score = (if (attr.optBoolean("ai_translated") || attr.optBoolean("machine_translated")) 20 else 0) -
                 minOf(attr.optInt("ratings", 0), 10) - minOf(attr.optInt("download_count", 0) / 100, 5)
@@ -471,8 +523,9 @@ object OnlineSubtitleClient {
         }
         val bytes = getBytes(link) ?: return null
         val srtText = parseToSrt(bytes)
-        if (srtText == null) {
-            Log.w(TAG, "OpenSubtitles 字幕解析失败: fileId=$bestFileId")
+        if (srtText == null || !hasUsableCues(srtText)) {
+            Log.w(TAG, "OpenSubtitles 字幕解析失败或无有效中文 cue，不缓存: fileId=$bestFileId")
+            markInvalidSub(contentKey)
             return null
         }
         val file = File(subtitleDir(context), "${md5(contentKey)}.srt")
@@ -705,6 +758,11 @@ object OnlineSubtitleClient {
             Log.d(TAG, "字幕缓存命中: ${cached.name}")
             return Result(cached, cached.name)
         }
+        // 缓存无效/不存在时，若此前确认该内容无有效字幕则暂停重试，避免反复扣下载额度
+        if (skipInvalidSub(contentKey)) {
+            Log.d(TAG, "该内容此前无有效中文字幕，暂停重试: $contentKey")
+            return null
+        }
 
         val (cleanTitle, year) = cleanTitleAndYear(rawTitle)
         Log.d(TAG, "解析片名: raw=$rawTitle clean=$cleanTitle year=$year")
@@ -777,6 +835,9 @@ object OnlineSubtitleClient {
             val isSrt = subtype.contains("srt", ignoreCase = true) || subtype.contains("subrip", ignoreCase = true)
             val isAss = subtype.contains("ass", ignoreCase = true) || subtype.contains("ssa", ignoreCase = true)
             if (!isSrt && !isAss) continue
+            // 同名不同片的字幕（如 Alpha Males 剧集冒充 Alpha 电影）直接排除
+            val title = o.optString("native_name", "").ifBlank { o.optString("videoname", "") }
+            if (!titleCompatible(query, title)) continue
             val lang = o.optJSONObject("lang")?.optJSONObject("langlist")
             val isChs = lang?.optBoolean("langchs", false) == true
             val vote = o.optInt("vote_score", 0)
@@ -812,8 +873,9 @@ object OnlineSubtitleClient {
             return null
         }
         val srtText = parseToSrt(bytes)
-        if (srtText == null) {
-            Log.w(TAG, "字幕解析失败（zip/编码/格式不支持）: id=$bestId")
+        if (srtText == null || !hasUsableCues(srtText)) {
+            Log.w(TAG, "Assrt 字幕解析失败或无有效中文 cue，不缓存: id=$bestId")
+            markInvalidSub(contentKey)
             return null
         }
         val file = File(subtitleDir(context), "${md5(contentKey)}.srt")
@@ -826,16 +888,25 @@ object OnlineSubtitleClient {
     fun cachedSubtitle(context: Context, contentKey: String): File? {
         val f = File(subtitleDir(context), "${md5(contentKey)}.srt")
         if (!f.exists() || f.length() <= 40) return null
-        val head = try { f.readText(Charsets.UTF_8).take(200) } catch (_: Throwable) { return null }
-        // 有效 SRT 开头应是可选 BOM + 数字序号 + 时间轴 "-->"，排除 zip(PK)/ASS/HTML 等无效缓存
-        val valid = !head.startsWith("PK") &&
-            !head.contains("[Script Info]", ignoreCase = true) &&
-            head.contains("-->")
-        if (!valid) {
+        val text = try {
+            f.readText(Charsets.UTF_8).removePrefix("\uFEFF")
+        } catch (_: Throwable) {
+            return null
+        }
+        if (text.startsWith("PK") || text.contains("[Script Info]", ignoreCase = true)) {
             Log.w(TAG, "缓存字幕无效（旧格式），删除重下: ${f.name}")
             f.delete()
             return null
         }
+        val normalized = normalizeSrtTiming(text)
+        if (!hasUsableCues(normalized)) {
+            Log.w(TAG, "缓存字幕无有效中文 cue，删除并暂停重试: ${f.name}")
+            f.delete()
+            markInvalidSub(contentKey)
+            return null
+        }
+        // 旧缓存用点号时间轴时就地规范化，ExoPlayer 才能解析出 cue
+        if (normalized != text) runCatching { f.writeText(normalized, Charsets.UTF_8) }
         return f
     }
 

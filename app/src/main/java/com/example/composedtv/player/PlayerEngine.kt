@@ -580,7 +580,8 @@ class PlayerEngine(private val context: Context) {
     /**
      * 在线字幕自动加载入口：仅点播调用。
      * 规则：内嵌已有中文字幕 → 用它，不干预；内嵌只有英文/无字幕 → IMDb 解析后
-     * 优先 OpenSubtitles、失败回退 Assrt；成功挂外挂，失败关闭字幕并提示额度等原因。
+     * 优先 OpenSubtitles、失败回退 Assrt；成功挂外挂，失败则启用内嵌英文字幕，
+     * 无英文轨才关闭字幕并提示额度等原因。
      */
     private fun autoLoadOnlineSubtitle() {
         autoSubtitleJob?.cancel()
@@ -608,10 +609,12 @@ class PlayerEngine(private val context: Context) {
                 val result = OnlineSubtitleClient.findChineseSubtitle(context, contentKey, rawTitle)
                 quotaHint = OnlineSubtitleClient.consumeHint()
                 if (result == null) {
-                    Log.d(TAG, "自动字幕：未找到在线中文字幕，关闭字幕 hint=$quotaHint")
+                    Log.d(TAG, "自动字幕：未找到在线中文字幕 hint=$quotaHint")
                     withContext(Dispatchers.Main) {
-                        disableSubtitles()
-                        showHint(quotaHint ?: "未找到在线中文字幕")
+                        val fallbackToEnglish = enableEmbeddedEnglish()
+                        if (!fallbackToEnglish) disableSubtitles()
+                        val reason = quotaHint ?: "未找到在线中文字幕"
+                        showHint(if (fallbackToEnglish) "$reason，已切换内置英文字幕" else "$reason，已关闭字幕")
                     }
                     return@launch
                 }
@@ -646,13 +649,42 @@ class PlayerEngine(private val context: Context) {
         return false
     }
 
-    /** 关闭所有字幕（在线字幕下载失败时调用） */
+    /** 关闭所有字幕（无内嵌英文字幕可回退时调用） */
     private fun disableSubtitles() {
         val exo = player ?: return
         exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
             .build()
         Log.d(TAG, "自动字幕：关闭字幕")
+    }
+
+    /**
+     * 外挂中文字幕失败时尝试启用内嵌英文字幕。
+     * @return true 表示已找到并选中英文字幕轨；false 表示没有可用英文轨
+     */
+    private fun enableEmbeddedEnglish(): Boolean {
+        val exo = player ?: return false
+        for (group in exo.currentTracks.groups) {
+            if (group.type != C.TRACK_TYPE_TEXT) continue
+            for (i in 0 until group.length) {
+                val fmt = group.getTrackFormat(i)
+                val lang = (fmt.language ?: "").lowercase(Locale.US)
+                val label = (fmt.label ?: "").lowercase(Locale.US)
+                if (lang.startsWith("en") || lang == "eng" ||
+                    label.contains("english") || label.contains("英文")
+                ) {
+                    exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                        .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                        .addOverride(TrackSelectionOverride(group.mediaTrackGroup, i))
+                        .build()
+                    Log.d(TAG, "自动字幕：外挂失败，已启用内嵌英文字幕 label=${fmt.label} lang=${fmt.language}")
+                    return true
+                }
+            }
+        }
+        Log.d(TAG, "自动字幕：外挂失败且无内嵌英文字幕")
+        return false
     }
 
     /** 外挂中文字幕轨的唯一标记，便于在多条字幕轨中精确定位并强制选中 */
