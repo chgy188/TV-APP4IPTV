@@ -93,8 +93,10 @@ data class PlayerState(
     val loadSpeedKbps: Int = 0,
     /** 真实下载速度（Kbps，按真实字节数测量）：停滞时为 0，用于区分"假速率"与真实传输 */
     val loadSpeedRealKbps: Int = 0,
-    /** 当前尝试已下载总字节（MB，真实测量） */
+    /** 当前尝试已下载总字节（MB，真实测量）；仅供诊断 HUD 使用，不代表当前缓冲水位 */
     val totalBytesLoadedMB: Float = 0f,
+    /** 当前播放位置前方还能播多久（毫秒），0 表示无缓冲或未知 */
+    val bufferAheadMs: Long = 0L,
     /** 当前尝试实际请求的 URL（直连为源地址；代理为 /api/hls?url= 包裹地址），供排查 */
     val currentLoadUrl: String = ""
 )
@@ -311,19 +313,22 @@ class PlayerEngine(private val context: Context) {
      * 起播缓冲采样：以 bufferedPosition - currentPosition（还能播多久）作为真实水位。
      * 建连/无数据阶段用极缓时间底水位兜底；单调不回退 + 平滑步进，形成缓缓注水的观感。
      */
+    /** 当前播放位置前方的可播缓冲（毫秒）；播放器未就绪或无缓冲时返回 0 */
+    private fun currentBufferAheadMs(): Long {
+        val p = player ?: return 0L
+        val bp = p.bufferedPosition
+        val cp = p.currentPosition
+        return if (bp == C.TIME_UNSET || cp == C.TIME_UNSET) 0L
+        else (bp - cp).coerceAtLeast(0L)
+    }
+
     private fun startBufferSampling() {
         bufferSamplerJob?.cancel()
         _bufferProgress.value = 0f
         val startedAt = android.os.SystemClock.elapsedRealtime()
         bufferSamplerJob = scope.launch {
             while (true) {
-                val p = player
-                val aheadMs = if (p != null) {
-                    val bp = p.bufferedPosition
-                    val cp = p.currentPosition
-                    if (bp == C.TIME_UNSET || cp == C.TIME_UNSET) 0L
-                    else (bp - cp).coerceAtLeast(0L)
-                } else 0L
+                val aheadMs = currentBufferAheadMs()
                 val fromData = (aheadMs.toFloat() / bufferFullMs).coerceIn(0f, 1f)
                 val elapsed = android.os.SystemClock.elapsedRealtime() - startedAt
                 val fromTime = (elapsed / 9000f).coerceIn(0f, 0.22f)
@@ -1676,6 +1681,7 @@ class PlayerEngine(private val context: Context) {
     private fun startConnStatsSampler() {
         connStatsJob?.cancel()
         lastTotalBytes = 0L
+        updateState(bufferAheadMs = 0L)
         var prevBytes = 0L
         // 数据源逐字节上报的真实读取量（长连接下 AnalyticsListener 要等整段 Load 结束才回调，
         // 单段几十 GB 的直连 MKV 可能几分钟都不回调一次，速率/已缓存会恒为 0）
@@ -1693,7 +1699,11 @@ class PlayerEngine(private val context: Context) {
                 val kbps = ((total - prevBytes) * 8 / 1000).toInt()
                 prevBytes = total
                 DebugDiagnostics.setConnInfo(kbps, total / 1_000_000f, _state.value.currentLoadUrl)
-                updateState(loadSpeedRealKbps = kbps, totalBytesLoadedMB = total / 1_000_000f)
+                updateState(
+                    loadSpeedRealKbps = kbps,
+                    totalBytesLoadedMB = total / 1_000_000f,
+                    bufferAheadMs = currentBufferAheadMs()
+                )
 
                 // 起播竞速结束后继续采样真实速率，但不再做候选切换/重载看门狗。
                 // 否则 HUD 会永远停在起播瞬间的 0 Kb/s，而已下载字节还停在几 MB。
@@ -2315,6 +2325,7 @@ class PlayerEngine(private val context: Context) {
         loadSpeedKbps: Int = _state.value.loadSpeedKbps,
         loadSpeedRealKbps: Int = _state.value.loadSpeedRealKbps,
         totalBytesLoadedMB: Float = _state.value.totalBytesLoadedMB,
+        bufferAheadMs: Long = _state.value.bufferAheadMs,
         currentLoadUrl: String = _state.value.currentLoadUrl
     ) {
         _state.value = PlayerState(
@@ -2335,6 +2346,7 @@ class PlayerEngine(private val context: Context) {
             loadSpeedKbps = loadSpeedKbps,
             loadSpeedRealKbps = loadSpeedRealKbps,
             totalBytesLoadedMB = totalBytesLoadedMB,
+            bufferAheadMs = bufferAheadMs,
             currentLoadUrl = currentLoadUrl
         )
     }

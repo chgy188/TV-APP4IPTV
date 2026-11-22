@@ -912,7 +912,7 @@ fun PlayerScreen(
             }
         }
 
-        // 缓冲期间显示真实下载速率与已缓存字节：用于肉眼判断「是在下数据还是卡在解析容器」。
+        // 缓冲期间显示真实下载速率与还能播多久：用于区分「在慢慢下数据」还是「有数据却出不了帧」。
         if (!firstFrameRendered || playerState.isLoading) {
             val mbs = playerState.loadSpeedRealKbps / 8000f
             val speedText = when {
@@ -930,7 +930,9 @@ fun PlayerScreen(
             ) {
                 Text("↓ $speedText", color = Color(0xFF7CD4FF), fontSize = 13.sp)
                 Text(
-                    "已缓存 ${String.format("%.0f", playerState.totalBytesLoadedMB)} MB",
+                    if (playerState.bufferAheadMs > 0)
+                        "可播 ${String.format("%.1f", playerState.bufferAheadMs / 1000f)}s"
+                    else "缓冲 0s",
                     color = Color(0xCCFFFFFF),
                     fontSize = 13.sp
                 )
