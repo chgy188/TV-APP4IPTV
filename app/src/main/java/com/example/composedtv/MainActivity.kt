@@ -11,6 +11,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -59,6 +62,13 @@ class MainActivity : ComponentActivity() {
         // 保持屏幕常亮：阻止设备因闲置超时进入锁屏/屏保（TV IPTV 应用常驻前台场景）。
         // FLAG_KEEP_SCREEN_ON 由窗口系统自动管理，无需 WAKE_LOCK 权限，离开应用即失效。
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        // 沉浸式：内容延伸到状态栏/手势区下方，并隐藏系统栏，避免 Pad/Android 10+ 手势导航在底部露出浅色细边。
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            hide(WindowInsetsCompat.Type.systemBars())
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
 
         // 捕获 Activity 引用，供下方 Compose 树（经 AppContent 间接渲染）回调退出 APP
         val self = this
