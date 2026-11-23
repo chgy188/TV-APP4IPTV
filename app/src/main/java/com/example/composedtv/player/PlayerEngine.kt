@@ -128,6 +128,15 @@ class PlayerEngine(private val context: Context) {
     /** 供 PlayerScreen 订阅的实时字幕状态 */
     val liveSubtitleState: kotlinx.coroutines.flow.StateFlow<LiveSubtitleUi> =
         liveSubtitleController.ui
+    /** 字幕时间轴对齐用的媒体时钟：直接读主播放器当前位置 */
+    fun bindSubtitleClock() {
+        liveSubtitleController.setMediaClock { getCurrentPosition() }
+    }
+
+    init {
+        // 字幕时间轴依赖播放位置：引擎一建好就注入，避免忘调用导致全部 cue 时间戳为 0
+        bindSubtitleClock()
+    }
     /** 设置页触发的模型手动下载 / 删除缓存 */
     fun downloadAsrModelNow() = liveSubtitleController.downloadModelNow()
     fun deleteAsrModels() = liveSubtitleController.deleteModels()

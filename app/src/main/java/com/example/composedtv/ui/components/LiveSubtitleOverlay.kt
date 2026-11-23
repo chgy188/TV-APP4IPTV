@@ -17,26 +17,41 @@ import androidx.compose.ui.unit.sp
 import com.example.composedtv.asr.LiveSubtitleUi
 
 /**
- * 实时英文字幕悬浮层：只显示「当前这一句」，不做已确认句子的上屏滞留。
+ * 实时英文字幕悬浮层：单行，按「播放器媒体时间」取字幕。
  *
- * - 有中间结果（partial）就显示它，随识别不断刷新，像真正的实时字幕；
- * - 中间结果为空时，保留最近一条已确认句子（避免句子之间出现空档闪烁）；
- * - 白字加粗 + 深色底（85% 黑），两行以内，底部居中。
- * 未出字时只在下载/初始化/错误状态下显示一枚状态提示，避免常驻遮挡画面。
+ * 时间轴对齐策略：
+ * - 已确认句子带 [startMs, endMs] 的媒体时间窗（endMs = 确认时刻 + 停留时间）；
+ * - 每帧传入当前播放位置 [positionMs]，只取窗口覆盖当前位置的那一条 → 字幕不会滞留、
+ *   暂停时停住不消失、seek/切台后旧字幕不再串到新画面上；
+ * - 识别中间结果（partial）优先显示，让「正在说的话」立刻上屏；
+ * - 拿不到播放位置（positionMs <= 0，尚未起播）时退化成「最近一句」模式。
+ *
+ * 视觉：白字加粗 24sp + 86% 黑底，最多两行，底部居中。
  */
 @Composable
 fun LiveSubtitleOverlay(
     ui: LiveSubtitleUi,
+    positionMs: Long,
     modifier: Modifier = Modifier
 ) {
     if (!ui.enabled) return
 
-    // 当前要显示的「活的」那一句：优先中间结果，否则用最近一条确认句兜底
+    val activeCue = if (positionMs > 0L) {
+        ui.cues.lastOrNull { positionMs >= it.startMs && positionMs <= it.endMs }
+    } else {
+        null
+    }
+
     val liveText = when {
+        // 正在说的话优先，保证「说出来就上屏」
         ui.partial.isNotBlank() -> ui.partial
-        ui.lines.isNotEmpty() -> ui.lines.last()
+        // 没有进行中的识别结果 → 用时间轴里覆盖当前位置的那一句
+        activeCue != null -> activeCue.text
+        // 没有时钟的降级模式：显示最近一句
+        positionMs <= 0L && ui.lines.isNotEmpty() -> ui.lines.joinToString("\n")
         else -> ""
     }
+
     val showStatus = liveText.isBlank() && ui.statusText.isNotBlank() &&
             (!ui.active || ui.downloading || ui.error != null)
 

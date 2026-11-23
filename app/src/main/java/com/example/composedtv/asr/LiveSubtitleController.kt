@@ -48,6 +48,27 @@ class LiveSubtitleController(context: Context) {
     /** 上一句已确认文本，用于剪掉 partial 里重复的结尾 */
     private var lastFinal: String = ""
 
+    /** 媒体时钟：读取播放器当前位置（毫秒），由 PlayerEngine 注入 */
+    @Volatile
+    private var mediaClock: () -> Long = { -1L }
+
+    /** 当前未确认句子「开始被识别到」的媒体时间；-1 表示无进行中的句子 */
+    private var segmentStartMs: Long = -1L
+
+    fun setMediaClock(clock: () -> Long) {
+        mediaClock = clock
+    }
+
+    /** 当前媒体时间；拿不到（<0）时返回 -1，调用方按「不对齐」降级处理 */
+    private fun mediaNow(): Long {
+        val v = try {
+            mediaClock()
+        } catch (_: Throwable) {
+            -1L
+        }
+        return if (v > 0L) v else -1L
+    }
+
     /** 设置变更时由 PlayerEngine 调用（播放中修改即时生效） */
     fun configure(enabled: Boolean, mode: AsrEngineMode) {
         val changed = this.enabled != enabled || this.mode != mode
@@ -79,7 +100,15 @@ class LiveSubtitleController(context: Context) {
             }
             // 切台时引擎被保留，但消费者协程在上次 onPlaybackStopped 里被取消，必须重启
             if (consumerJob?.isActive != true) startConsumer()
-            _ui.update { it.copy(active = true, statusText = "实时英文字幕已启用（$engineLabel）") }
+            segmentStartMs = -1L
+            _ui.update {
+                it.copy(
+                    active = true,
+                    statusText = "实时英文字幕已启用（$engineLabel）",
+                    cues = emptyList(),
+                    asrLagMs = 0L
+                )
+            }
         } else if (startJob?.isActive != true) {
             startInternal()
         }
@@ -94,17 +123,18 @@ class LiveSubtitleController(context: Context) {
             engine?.reset()
         } catch (_: Throwable) {
         }
+        segmentStartMs = -1L
         _ui.update {
             it.copy(
                 active = false,
                 partial = "",
                 lines = emptyList(),
+                cues = emptyList(),
+                asrLagMs = 0L,
                 statusText = if (enabled) "将在播放开始后启用" else "实时字幕已关闭"
             )
         }
-    }
-
-    /** 设置页「下载模型」按钮 */
+    }    /** 设置页「下载模型」按钮 */
     fun downloadModelNow() {
         scope.launch {
             val spec = AsrModelCatalog.spec(resolveKind())
@@ -328,14 +358,39 @@ class LiveSubtitleController(context: Context) {
         if (cleanFinal.isNotEmpty() || cleanPartial.isNotEmpty()) {
             Log.d("AsrCtrl", "asr text partial='$cleanPartial' final='$cleanFinal'")
         }
+        // ASR 落后程度：环形缓冲里还堆着多少毫秒没喂进引擎（16 samples = 1ms）
+        val lagMs = PcmTapBus.available() / 16L
         clearJob?.cancel()
+
         if (cleanFinal.isNotEmpty()) {
             lastFinal = cleanFinal
             val wrapped = wrapLines(cleanFinal)
-            _ui.update { current ->
-                current.copy(lines = wrapped, partial = "")
+            val now = mediaNow()
+            if (now > 0L) {
+                // 句子窗口用媒体时间：起点取「这句第一次出现 partial 的时刻」，终点取确认时刻
+                val start = if (segmentStartMs > 0L) segmentStartMs else (now - 1_500L)
+                val cue = SubtitleCue(
+                    startMs = start.coerceAtLeast(0L),
+                    endMs = now + CUE_HOLD_MS,
+                    text = wrapped.joinToString("\n")
+                )
+                _ui.update { current ->
+                    val kept = current.cues
+                        .filter { it.endMs > now - CUE_KEEP_MS }
+                        .takeLast(CUE_MAX - 1)
+                    current.copy(
+                        lines = wrapped,
+                        partial = "",
+                        cues = (kept + cue).takeLast(CUE_MAX),
+                        asrLagMs = lagMs
+                    )
+                }
+            } else {
+                // 拿不到播放位置（还没起播）：退化成「无时间轴」模式，仍按老逻辑显示
+                _ui.update { current -> current.copy(lines = wrapped, partial = "", asrLagMs = lagMs) }
             }
-            // 说完了保持 5 秒再淡出，否则旧字幕会一直占着屏幕
+            segmentStartMs = -1L
+            // 说完了保持一段时间再淡出，避免旧字幕一直占着屏幕
             clearJob = scope.launch {
                 delay(LINE_LINGER_MS)
                 _ui.update { it.copy(lines = emptyList(), partial = "") }
@@ -343,9 +398,11 @@ class LiveSubtitleController(context: Context) {
         } else {
             val wrapped = wrapLines(stripOverlap(cleanPartial))
             if (wrapped.isEmpty()) return
+            if (segmentStartMs <= 0L) segmentStartMs = mediaNow()
             val text = wrapped.joinToString("\n")
             _ui.update { current ->
-                if (current.partial == text) current else current.copy(partial = text)
+                if (current.partial == text && current.asrLagMs == lagMs) current
+                else current.copy(partial = text, asrLagMs = lagMs)
             }
         }
     }
@@ -435,6 +492,15 @@ class LiveSubtitleController(context: Context) {
         private const val CHUNK_SAMPLES = 3_200 // 200ms @16k
         private const val MAX_LINES = 2
         private const val LINE_LINGER_MS = 5_000L
+
+        /** 句子确认后，字幕额外停留多久（时间轴窗口 = 确认时刻 + 该值） */
+        private const val CUE_HOLD_MS = 1_500L
+
+        /** 时间轴最多回看多久的 cue（超出直接丢，避免列表无限增长） */
+        private const val CUE_KEEP_MS = 30_000L
+
+        /** 同时保留的 cue 上限 */
+        private const val CUE_MAX = 12
     }
 }
 

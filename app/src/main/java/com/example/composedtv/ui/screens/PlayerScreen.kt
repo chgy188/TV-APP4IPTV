@@ -256,6 +256,16 @@ fun PlayerScreen(
     val currentPlayer by engine.playerFlow.collectAsState()
     // 实时英文字幕状态（下载进度 / 出字 / 错误提示）
     val liveSubtitleUi by engine.liveSubtitleState.collectAsState()
+    // 字幕时间轴对齐用：按 100ms 采样播放位置，供悬浮层挑「窗口覆盖当前位置」的那条字幕。
+    // 只有开启实时字幕时才跑这个 ticker，避免白耗帧。
+    var subtitleClockMs by remember { mutableStateOf(0L) }
+    LaunchedEffect(liveSubtitleUi.enabled) {
+        if (!liveSubtitleUi.enabled) return@LaunchedEffect
+        while (true) {
+            subtitleClockMs = engine.getCurrentPosition()
+            kotlinx.coroutines.delay(100)
+        }
+    }
     var engineInitialized by remember { mutableStateOf(false) }
 
     // ===== 影片信息浮层（点播播放中按上方向键唤出）=====
@@ -1063,8 +1073,10 @@ fun PlayerScreen(
         }
 
         // 实时英文字幕悬浮层：仅当字幕来源选「实时识别」时才有内容
+        // positionMs 用于时间轴对齐（按播放位置挑字幕，而不是追着识别结果滚动）
         LiveSubtitleOverlay(
             ui = liveSubtitleUi,
+            positionMs = subtitleClockMs,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(bottom = if (isVod && vodControlsVisible) 118.dp else 42.dp)

@@ -56,6 +56,13 @@ data class AsrDeviceProfile(
     }
 }
 
+/** 一条时间轴字幕：窗口按「播放器媒体时间」定义，渲染时按当前位置取用 */
+data class SubtitleCue(
+    val startMs: Long,
+    val endMs: Long,
+    val text: String
+)
+
 /** 实时字幕 UI 状态（供 Compose 悬浮层 / 设置抽屉读取） */
 data class LiveSubtitleUi(
     /** 用户是否在设置里开启 */
@@ -73,6 +80,10 @@ data class LiveSubtitleUi(
     val lines: List<String> = emptyList(),
     /** 正在识别的中间结果（灰色显示） */
     val partial: String = "",
+    /** 带媒体时间戳的已确认字幕（时间轴对齐用，旧→新） */
+    val cues: List<SubtitleCue> = emptyList(),
+    /** ASR 相对播放位置的滞后（毫秒，诊断用；负数/0 表示未知） */
+    val asrLagMs: Long = 0L,
     /** 状态提示（准备中 / 已启用 / 错误） */
     val statusText: String = "",
     val error: String? = null
