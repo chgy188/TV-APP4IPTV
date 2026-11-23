@@ -57,6 +57,12 @@ android {
             }
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        // 电视盒子只有 ARM：只保留 arm64-v8a（当贝 DBU1/MT9669）与 armeabi-v7a（极米 H1S/A17），
+        // 避免为 x86 白白背 30MB+ 的 Vosk/ffmpeg 原生库。
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
     }
 
     signingConfigs {
@@ -97,6 +103,11 @@ android {
             isMinifyEnabled = false
             // 仅用于本机真机验证：与线上包签名不同，另起一个包名并存安装，避免覆盖/卸载丢数据
             applicationIdSuffix = ".dbg"
+            // 真机盒子之外的模拟器 / x86 测试机也带上原生库，方便验证字幕链路；
+            // release 仍然只有 ARM 两套，不会为 x86 白背 20MB+
+            ndk {
+                abiFilters += "x86_64"
+            }
         }
     }
 
@@ -179,6 +190,14 @@ dependencies {
 
     // 二维码生成（官网二维码，纯 Java 核心库，体积小、无 Android 依赖）
     implementation("com.google.zxing:core:3.5.3")
+
+    // 实时英文字幕：
+    // - Vosk（Apache-2.0）：Android 5.1 老设备（极米 H1S）走的轻量后端
+    implementation("com.alphacephei:vosk-android:0.3.75")
+    // - sherpa-onnx 官方 Kotlin API（jar 来自 1.12.x Android 预编译包）；
+    //   配套 JNI 仅打包 arm64（libsherpa-onnx-jni.so + libonnxruntime.so 在 src/main/jniLibs），
+    //   当贝 DBU1 等 arm64 设备使用；API<23/非 arm64 设备自动落回 Vosk。
+    implementation(files("libs/sherpa-onnx-android.jar"))
 
     // Java 8 核心库脱糖：minSdk=21 的设备（API<24）缺少 Map.putIfAbsent 等
     // Java 8 默认方法，运行时直接 NoSuchMethodError 闪退。需开启脱糖才能在

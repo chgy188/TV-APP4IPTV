@@ -115,7 +115,8 @@ import com.example.composedtv.data.remote.OnlineSubtitleClient
 import com.example.composedtv.player.PlaylistItem
 import com.example.composedtv.ui.components.SettingsDrawer
 import com.example.composedtv.ui.components.SidePanel
-import com.example.composedtv.ui.components.WaterGlassLoader
+import com.example.composedtv.ui.components.LiveSubtitleOverlay
+import com.example.composedtv.ui.components.PetalSpinner
 import com.example.composedtv.ui.components.ambientGradientBackdrop
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -124,6 +125,8 @@ import androidx.compose.animation.core.tween
 import coil.compose.AsyncImage
 import com.example.composedtv.viewmodel.ChannelEntry
 import com.example.composedtv.viewmodel.PlayerViewModel
+import com.example.composedtv.viewmodel.SubtitleSource
+import com.example.composedtv.asr.AsrEngineMode
 import com.example.composedtv.data.local.LocalFavorite
 import com.example.composedtv.data.local.LocalFavoritesStore
 import android.net.Uri
@@ -251,6 +254,8 @@ fun PlayerScreen(
         engine.applyPlaybackSettings(uiState.playbackSettings)
     }
     val currentPlayer by engine.playerFlow.collectAsState()
+    // 实时英文字幕状态（下载进度 / 出字 / 错误提示）
+    val liveSubtitleUi by engine.liveSubtitleState.collectAsState()
     var engineInitialized by remember { mutableStateOf(false) }
 
     // ===== 影片信息浮层（点播播放中按上方向键唤出）=====
@@ -299,6 +304,8 @@ fun PlayerScreen(
         val opt = if (subtitleSelectedIndex <= 0) null
                   else subtitleOptions.getOrNull(subtitleSelectedIndex - 1)
         engine.selectSubtitle(opt)
+        // 手动选字幕等同于把「字幕来源」切到对应模式，避免和实时识别字幕叠在一起
+        vm.updateSubtitleSource(if (opt == null) SubtitleSource.OFF else SubtitleSource.EMBEDDED)
         subtitleChooserVisible = false
         Toast.makeText(context, "字幕：${opt?.label ?: "关闭"}", Toast.LENGTH_SHORT).show()
     }
@@ -863,43 +870,20 @@ fun PlayerScreen(
                 .focusable(enabled = !uiState.settingsVisible)
         )
 
-        // 首帧渲染前：用渐变蒙版盖住视频层，避免起播 / 切台瞬间露出黑屏。
+        // 首帧渲染前：纯黑底 + 白色花瓣 spinner，替代原渐变背景与水杯动画。
         // 首帧一到立即撤掉（不加淡出动画），尽快切到真实画面。
         if (!firstFrameRendered) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .ambientGradientBackdrop()
-            )
-        }
-
-        // 起播 / 切台缓冲：水杯注水动画，水位随真实缓冲量增长。
-        // 渐变蒙版仍由 firstFrameRendered 立即撤除（不延迟出画），水杯仅短暂淡出。
-        AnimatedVisibility(
-            visible = !firstFrameRendered,
-            enter = fadeIn(animationSpec = tween(180)),
-            exit = fadeOut(animationSpec = tween(200))
-        ) {
-            Box(
-                modifier = Modifier.fillMaxSize(),
+                    .background(Color.Black),
                 contentAlignment = Alignment.Center
             ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
-                ) {
-                    WaterGlassLoader(progress = bufferProgress)
-                    Text(
-                        text = "缓冲中…",
-                        color = Color.White.copy(alpha = 0.88f),
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                }
+                PetalSpinner(color = Color.White, size = 46.dp)
             }
         }
 
-        // 播放期重新缓冲：画面已在，只保留极简 spinner，不用水杯遮挡视频
+        // 播放期重新缓冲：画面已在，只保留极简 spinner，不遮挡视频主体
         if (playerState.isLoading && firstFrameRendered) {
             Box(
                 modifier = Modifier.fillMaxSize(),
@@ -912,7 +896,8 @@ fun PlayerScreen(
             }
         }
 
-        // 缓冲期间显示真实下载速率与还能播多久：用于区分「在慢慢下数据」还是「有数据却出不了帧」。
+        // 缓冲期间显示真实下载速率：用于区分「在慢慢下数据」还是「有数据却出不了帧」。
+        // 原先还并排显示「可播 Xs」，实测 bufferAheadMs 基本恒为 0（该值没参考价值），已去掉。
         if (!firstFrameRendered || playerState.isLoading) {
             val mbs = playerState.loadSpeedRealKbps / 8000f
             val speedText = when {
@@ -925,17 +910,9 @@ fun PlayerScreen(
                     .align(Alignment.TopEnd)
                     .padding(top = 16.dp, end = 20.dp)
                     .background(Color(0xCC000000), RoundedCornerShape(6.dp))
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
             ) {
                 Text("↓ $speedText", color = Color(0xFF7CD4FF), fontSize = 13.sp)
-                Text(
-                    if (playerState.bufferAheadMs > 0)
-                        "可播 ${String.format("%.1f", playerState.bufferAheadMs / 1000f)}s"
-                    else "缓冲 0s",
-                    color = Color(0xCCFFFFFF),
-                    fontSize = 13.sp
-                )
             }
         }
 
@@ -975,39 +952,30 @@ fun PlayerScreen(
             )
         }
 
-        // 底部遥控器操作说明（与信息条同显隐，避免常驻遮挡画面）
-        if (playerState.showInfo && playerState.playlistSize > 0) {
+        // 底部遥控器操作说明：点播控制条出现时不再叠这排帮助（画面已经很挤），
+        // 仅直播侧保留（信息条出现时短暂提示按键含义）。
+        if (!isVod && playerState.showInfo && playerState.playlistSize > 0) {
             RemoteHint(
-                items = if (isVod) {
-                    listOf(
-                        "←→" to "快退/快进15s",
-                        "↓" to "控制条",
-                        "OK" to "暂停+节目单",
-                        "返回" to "关节目单/退首页",
-                        "MENU" to "设置"
-                    )
-                } else {
-                    listOf(
-                        "←" to "收藏",
-                        "→" to "重载",
-                        "↑↓" to "切台",
-                        "确定" to "节目栏",
-                        "MENU" to "设置",
-                        "返回" to "首页"
-                    )
-                },
+                items = listOf(
+                    "←" to "收藏",
+                    "→" to "重载",
+                    "↑↓" to "切台",
+                    "确定" to "节目栏",
+                    "MENU" to "设置",
+                    "返回" to "首页"
+                ),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .padding(16.dp)
             )
         }
 
-        // 面板打开时的遮罩：点击面板外空白区域关闭面板（绘制在 SidePanel 之下）
+        // 面板打开时的透明层：只负责「点面板外空白区域关闭面板」，不再压暗画面
+        // （用户要求节目单/设置面板弹出时视频不能有蒙版）
         if (uiState.sidePanelVisible) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color(0x55000000))
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -1094,6 +1062,14 @@ fun PlayerScreen(
             )
         }
 
+        // 实时英文字幕悬浮层：仅当字幕来源选「实时识别」时才有内容
+        LiveSubtitleOverlay(
+            ui = liveSubtitleUi,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = if (isVod && vodControlsVisible) 118.dp else 42.dp)
+        )
+
         // 右侧配置抽屉（MENU 键唤出）：调整播放参数
         SettingsDrawer(
             visible = uiState.settingsVisible,
@@ -1105,14 +1081,24 @@ fun PlayerScreen(
             onAutoAvSyncChange = { vm.updateAutoAvSync(it) },
             isGuest = isGuest,
             onStartChannelModeChange = { vm.updateStartChannelMode(it) },
+            onSubtitleSourceChange = { vm.updateSubtitleSource(it) },
+            onAsrEngineChange = { vm.updateAsrEngineMode(it) },
+            onAsrModelDownload = { engine.downloadAsrModelNow() },
+            onAsrModelDelete = { engine.deleteAsrModels() },
+            asrStatusText = liveSubtitleUi.statusText,
+            asrModelReady = liveSubtitleUi.modelReady,
+            asrDownloading = liveSubtitleUi.downloading,
+            asrDownloadPercent = liveSubtitleUi.downloadPercent,
+            asrModelApproxMb = if (uiState.playbackSettings.asrEngineMode == AsrEngineMode.VOSK) 39 else 69,
             diagEnabled = diagVisible,
             onToggleDiag = toggleDiag,
-            onResetDiag = { DebugDiagnostics.resetCounters() }
+            onResetDiag = { DebugDiagnostics.resetCounters() },
+            // 手机触屏：点画面区域直接收起面板（遥控器仍用返回/MENU）
+            onDismiss = { vm.hideSettingsDrawer() }
         )
 
         // 诊断 HUD（绘制在最上层；遥控器数字键 0 开关）
-        // 设置抽屉 / 节目栏打开时自动隐藏：HUD 固定在右上角，与右侧 560dp 宽的
-        // 设置抽屉、左侧节目栏会重叠遮挡，此时显示 HUD 也无意义。
+        // 设置抽屉 / 节目栏打开时自动隐藏：HUD 固定在右上角，会与抽屉右上角重叠。
         val hudVisible = diagVisible && !uiState.settingsVisible && !uiState.sidePanelVisible
         if (hudVisible) {
             DebugHudHost(
@@ -1123,33 +1109,21 @@ fun PlayerScreen(
             )
         }
 
-        // 初始加载中
+        // 初始加载中（频道/节目单还在拉取）：只留一个安静的小 spinner，
+        // 不再压一行「正在加载频道…」的大字，减少开局的提示噪音。
         if (uiState.isLoading && !uiState.initialChannelLoaded) {
             Box(
                 modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center
             ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
-                ) {
-                    CircularProgressIndicator(
-                        color = MaterialTheme.colorScheme.primary,
-                        strokeWidth = 3.dp
+                if (uiState.errorMessage != null) {
+                    Text(
+                        text = uiState.errorMessage!!,
+                        color = MaterialTheme.colorScheme.error,
+                        fontSize = 16.sp
                     )
-                    if (uiState.errorMessage != null) {
-                        Text(
-                            text = uiState.errorMessage!!,
-                            color = MaterialTheme.colorScheme.error,
-                            fontSize = 16.sp
-                        )
-                    } else {
-                        Text(
-                            text = "正在加载频道…",
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontSize = 16.sp
-                        )
-                    }
+                } else {
+                    PetalSpinner(color = Color(0xCCFFFFFF), size = 34.dp)
                 }
             }
         }

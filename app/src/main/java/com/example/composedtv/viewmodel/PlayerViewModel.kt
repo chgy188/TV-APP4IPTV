@@ -6,6 +6,7 @@ import android.content.SharedPreferences
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.composedtv.asr.AsrEngineMode
 import com.example.composedtv.data.remote.ApiChannel
 import com.example.composedtv.data.remote.ApiClient
 import com.example.composedtv.data.remote.ApiFavorite
@@ -109,6 +110,20 @@ enum class StartChannelMode(val value: Int) {
     }
 }
 
+/**
+ * 字幕来源（三选一，互斥）：避免「流内嵌字幕」和「实时识别字幕」同屏叠两层。
+ * - OFF：两套字幕都关，只看画面
+ * - EMBEDDED：用流/容器自带的英文字幕（PlayerView 渲染 text 轨）
+ * - LIVE：旁路取音做离线识别，实时上屏（此时强制关掉内嵌 text 轨）
+ */
+enum class SubtitleSource(val value: Int) {
+    OFF(0), EMBEDDED(1), LIVE(2);
+
+    companion object {
+        fun fromValue(v: Int) = entries.firstOrNull { it.value == v } ?: EMBEDDED
+    }
+}
+
 /** 播放参数设置（由 MENU 设置抽屉调整，持久化保存） */
 data class PlaybackSettings(
     /** 直连候选的起播超时（毫秒）：超过该时长仍未 READY 则切换下一个候选。
@@ -127,8 +142,16 @@ data class PlaybackSettings(
     /** 流畅优先：强制降到 720p/4Mbps，降低解码负载，缓解弱机/部分频道音画不同步 */
     val smoothPriority: Boolean = false,
     /** 音画同步自动恢复：持续掉帧判定为音视频漂移时自动重载重新同步 */
-    val autoAvSync: Boolean = true
+    val autoAvSync: Boolean = true,
+    /** 字幕来源：流内嵌英文字幕 / 实时识别字幕 / 关闭（三者互斥，不会同屏两套字幕） */
+    val subtitleSource: SubtitleSource = SubtitleSource.EMBEDDED,
+    /** 实时字幕识别引擎（AUTO 按硬件自动选择） */
+    val asrEngineMode: AsrEngineMode = AsrEngineMode.AUTO
 ) {
+
+    /** 实时识别是否启用（由字幕来源派生，避免两处状态打架） */
+    val liveSubtitleEnabled: Boolean get() = subtitleSource == SubtitleSource.LIVE
+
     companion object {
         private const val PREF_NAME = "playback_settings"
         private const val KEY_DIRECT_TIMEOUT = "direct_timeout_ms"
@@ -138,6 +161,9 @@ data class PlaybackSettings(
         private const val KEY_DIAG_HUD = "diag_hud_enabled"
         private const val KEY_SMOOTH = "smooth_priority"
         private const val KEY_AUTO_AV_SYNC = "auto_av_sync"
+        private const val KEY_SUBTITLE_SOURCE = "subtitle_source"
+        private const val KEY_LIVE_SUBTITLE = "live_subtitle_enabled" // 旧键，仅用于一次性迁移
+        private const val KEY_ASR_ENGINE = "asr_engine_mode"
 
         fun load(context: Context): PlaybackSettings {
             // 旧版（无用户后缀）数据一次性迁移到当前用户作用域
@@ -157,7 +183,15 @@ data class PlaybackSettings(
                 // 默认关闭（debug / release 一致），保持播放界面干净；用户在设置里手动开启后会持久化。
                 diagHudEnabled = sp.getBoolean(KEY_DIAG_HUD, false),
                 smoothPriority = sp.getBoolean(KEY_SMOOTH, false),
-                autoAvSync = sp.getBoolean(KEY_AUTO_AV_SYNC, true)
+                autoAvSync = sp.getBoolean(KEY_AUTO_AV_SYNC, true),
+                // 老版本只有「实时字幕开关」：开着迁移成实时字幕，否则用流内嵌字幕
+                subtitleSource = run {
+                    val saved = sp.getInt(KEY_SUBTITLE_SOURCE, -1)
+                    if (saved >= 0) SubtitleSource.fromValue(saved)
+                    else if (sp.getBoolean(KEY_LIVE_SUBTITLE, false)) SubtitleSource.LIVE
+                    else SubtitleSource.EMBEDDED
+                },
+                asrEngineMode = AsrEngineMode.fromValue(sp.getInt(KEY_ASR_ENGINE, AsrEngineMode.AUTO.value))
             )
         }
 
@@ -172,6 +206,9 @@ data class PlaybackSettings(
                 .putBoolean(KEY_DIAG_HUD, s.diagHudEnabled)
                 .putBoolean(KEY_SMOOTH, s.smoothPriority)
                 .putBoolean(KEY_AUTO_AV_SYNC, s.autoAvSync)
+                .putInt(KEY_SUBTITLE_SOURCE, s.subtitleSource.value)
+                .putBoolean(KEY_LIVE_SUBTITLE, s.liveSubtitleEnabled)
+                .putInt(KEY_ASR_ENGINE, s.asrEngineMode.value)
                 .apply()
         }
     }
@@ -277,33 +314,43 @@ data class LastPlayedChannel(
 /** 设置抽屉可选值集合（供 UI 渲染单选列表） */
 object PlaybackSettingOptions {
     val directTimeoutOptions = listOf(
-        6_000L to "6秒",
-        10_000L to "10秒(网络差/源慢)",
-        20_000L to "20秒(极慢源)",
-        40_000L to "40秒(境外/慢源/默认)"
+        6_000L to "6 秒",
+        10_000L to "10 秒",
+        20_000L to "20 秒",
+        40_000L to "40 秒"
     )
     val proxyTimeoutOptions = listOf(
-        7_000L to "7秒(网络好)",
-        10_000L to "10秒(默认)",
-        15_000L to "15秒(网络差)",
-        20_000L to "20秒(极慢/代理不稳)"
+        7_000L to "7 秒",
+        10_000L to "10 秒",
+        15_000L to "15 秒",
+        20_000L to "20 秒"
     )
     val rendererOptions = listOf(
-        RendererMode.AUTO to "自动(默认)",
-        RendererMode.SURFACE to "SurfaceView(性能优)",
-        RendererMode.TEXTURE to "TextureView(兼容)"
+        RendererMode.AUTO to "自动",
+        RendererMode.SURFACE to "SurfaceView",
+        RendererMode.TEXTURE to "TextureView"
     )
     val smoothPriorityOptions = listOf(
-        false to "关(默认，画质优先)",
-        true to "开(降720p，缓解卡顿/不同步)"
+        false to "关",
+        true to "开（720p 更稳）"
     )
     val autoAvSyncOptions = listOf(
-        true to "开(默认，掉帧自动重新同步)",
-        false to "关(仅手动右键重载)"
+        true to "开",
+        false to "关"
     )
     val startChannelOptions = listOf(
-        StartChannelMode.FAVORITE_FIRST to "收藏第一个(默认)",
-        StartChannelMode.LAST_PLAYED to "上次退出频道"
+        StartChannelMode.FAVORITE_FIRST to "收藏首个",
+        StartChannelMode.LAST_PLAYED to "上次频道"
+    )
+    val subtitleSourceOptions = listOf(
+        SubtitleSource.EMBEDDED to "内置字幕",
+        SubtitleSource.LIVE to "实时识别",
+        SubtitleSource.OFF to "关闭"
+    )
+    val asrEngineOptions = listOf(
+        AsrEngineMode.AUTO to "自动（按硬件）",
+        AsrEngineMode.ZIPFORMER to "Zipformer",
+        AsrEngineMode.VOSK to "Vosk"
     )
 }
 
@@ -1306,6 +1353,16 @@ class PlayerViewModel(private val app: Application) : AndroidViewModel(app) {
 
     fun updateAutoAvSync(v: Boolean) {
         commitSettings(_uiState.value.playbackSettings.copy(autoAvSync = v))
+    }
+
+    /** 字幕来源切换（内置 / 实时识别 / 关闭；持久化，播放中由 engine 即时生效） */
+    fun updateSubtitleSource(source: SubtitleSource) {
+        commitSettings(_uiState.value.playbackSettings.copy(subtitleSource = source))
+    }
+
+    /** 实时字幕识别引擎（AUTO / Zipformer / Vosk） */
+    fun updateAsrEngineMode(mode: AsrEngineMode) {
+        commitSettings(_uiState.value.playbackSettings.copy(asrEngineMode = mode))
     }
 
     private fun commitSettings(next: PlaybackSettings) {

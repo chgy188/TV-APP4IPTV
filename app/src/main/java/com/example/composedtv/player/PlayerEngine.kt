@@ -33,6 +33,10 @@ import com.example.composedtv.data.local.LocalFavoritesStore
 import com.example.composedtv.data.local.LocalFavorite
 import com.example.composedtv.data.VodProgressStore
 import com.example.composedtv.data.remote.OnlineSubtitleClient
+import com.example.composedtv.asr.AsrRenderersFactory
+import com.example.composedtv.asr.LiveSubtitleController
+import com.example.composedtv.asr.LiveSubtitleUi
+import com.example.composedtv.asr.PcmTapBus
 import com.example.composedtv.debug.DebugDiagnostics
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancel
@@ -49,6 +53,7 @@ import okhttp3.OkHttpClient
 import okhttp3.TlsVersion
 import java.io.File
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /** 播放列表项 */
 data class PlaylistItem(
@@ -117,6 +122,15 @@ data class PlayerState(
  * 国内频道（country 为 CN/SK/澳门等）：完全不走代理，仅直连。
  */
 class PlayerEngine(private val context: Context) {
+
+    // ===== 实时英文字幕（旁路取音 → 离线识别，不依赖麦克风）=====
+    private val liveSubtitleController = LiveSubtitleController(context)
+    /** 供 PlayerScreen 订阅的实时字幕状态 */
+    val liveSubtitleState: kotlinx.coroutines.flow.StateFlow<LiveSubtitleUi> =
+        liveSubtitleController.ui
+    /** 设置页触发的模型手动下载 / 删除缓存 */
+    fun downloadAsrModelNow() = liveSubtitleController.downloadModelNow()
+    fun deleteAsrModels() = liveSubtitleController.deleteModels()
 
     companion object {
         private const val TAG = "PlayerEngine"
@@ -267,8 +281,95 @@ class PlayerEngine(private val context: Context) {
         proxyTimeoutMs = s.proxyTimeoutMs
         smoothPriority = s.smoothPriority
         autoAvSync = s.autoAvSync
+        // 实时英文字幕：开关 / 引擎选择即时生效（播放中切换会自动重启识别）
+        liveSubtitleController.configure(s.liveSubtitleEnabled, s.asrEngineMode)
+        // 字幕来源三选一：内置 / 实时识别 / 关闭，互斥，避免同屏两套字幕
+        applySubtitleSource(s.subtitleSource)
         DebugDiagnostics.setEnv(isLegacyDevice(), s.rendererMode.name)
         Log.d(TAG, "applyPlaybackSettings: direct=${directTimeoutMs} proxy=${proxyTimeoutMs} legacy=${isLegacyDevice()}")
+    }
+
+    /** 当前字幕来源（新建 / 胜出的 player 都要按它设置文字轨开关） */
+    private var subtitleSource: com.example.composedtv.viewmodel.SubtitleSource =
+        com.example.composedtv.viewmodel.SubtitleSource.EMBEDDED
+
+    /** 「该频道没有内置字幕」只提示一次，避免每次轨道刷新都弹 */
+    private var embeddedHintShownFor: String? = null
+
+    private val subtitleAvailabilityListener = object : Player.Listener {
+        override fun onTracksChanged(tracks: Tracks) {
+            if (subtitleSource != com.example.composedtv.viewmodel.SubtitleSource.EMBEDDED) return
+            if (tracks.containsType(C.TRACK_TYPE_TEXT)) return
+            val key = currentPlayingUrl ?: return
+            if (embeddedHintShownFor == key) return
+            embeddedHintShownFor = key
+            showHint("本频道没有内置英文字幕，可在 MENU 设置里切「实时识别字幕」")
+        }
+    }
+
+    /**
+     * 把字幕来源落到播放器：
+     * - LIVE：关掉内嵌 text 轨，只留实时识别字幕（否则 PlayerView 会同时渲染两套）
+     * - EMBEDDED：打开内嵌 text 轨，尽量选中英文字幕，同时停掉实时识别
+     * - OFF：两套都关
+     */
+    private fun applySubtitleSource(source: com.example.composedtv.viewmodel.SubtitleSource) {
+        subtitleSource = source
+        // 选「实时识别 / 关闭」时不再触发点播的自动外挂字幕，避免又叠一层；选回内置时恢复原有自动逻辑
+        if (source != com.example.composedtv.viewmodel.SubtitleSource.EMBEDDED) {
+            autoSubtitleEnabled = false
+            autoSubtitleJob?.cancel()
+            autoSubtitleJob = null
+        } else if (!subtitleManuallySet) {
+            autoSubtitleEnabled = true
+        }
+        applySubtitleSourceTo(player)
+    }
+
+    /** 用户是否手动用 CC 键选过字幕（选过就不再让自动外挂/自动内嵌覆盖） */
+    private var subtitleManuallySet = false
+
+    private fun applySubtitleSourceTo(exo: ExoPlayer?) {
+        exo ?: return
+        val params = exo.trackSelectionParameters.buildUpon()
+        when (subtitleSource) {
+            com.example.composedtv.viewmodel.SubtitleSource.LIVE -> {
+                params.clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            }
+            com.example.composedtv.viewmodel.SubtitleSource.OFF -> {
+                params.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            }
+            com.example.composedtv.viewmodel.SubtitleSource.EMBEDDED -> {
+                params.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            }
+        }
+        exo.trackSelectionParameters = params.build()
+        if (subtitleSource == com.example.composedtv.viewmodel.SubtitleSource.EMBEDDED) {
+            trySelectEmbeddedEnglish(exo)
+        }
+    }
+
+    /** 有英文字幕轨就优先选中它；没有就交给默认选择逻辑 */
+    private fun trySelectEmbeddedEnglish(exo: ExoPlayer) {
+        for (group in exo.currentTracks.groups) {
+            if (group.type != C.TRACK_TYPE_TEXT) continue
+            for (i in 0 until group.length) {
+                val fmt = group.getTrackFormat(i)
+                val lang = (fmt.language ?: "").lowercase(Locale.US)
+                val label = (fmt.label ?: "").lowercase(Locale.US)
+                if (lang.startsWith("en") || lang == "eng" ||
+                    label.contains("english") || label.contains("英文")
+                ) {
+                    exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                        .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                        .addOverride(TrackSelectionOverride(group.mediaTrackGroup, i))
+                        .build()
+                    return
+                }
+            }
+        }
     }
 
     /** 是否老设备：Android 6.0.1 (API 23) 及以下。老设备解码/渲染能力弱，需要降级策略 */
@@ -354,6 +455,16 @@ class PlayerEngine(private val context: Context) {
         if (_playerRef.value === exo) return
         _playerRef.value = exo
         DebugDiagnostics.attachPlayer(exo)
+        // 实时字幕：只让当前主 player 的 PCM 进入识别队列
+        PcmTapBus.setOwner(exo)
+        if (exo != null) {
+            // 新绑定的主 player 也要按当前字幕来源设置文字轨（LIVE 时关掉内嵌字幕）
+            applySubtitleSourceTo(exo)
+            exo.addListener(subtitleAvailabilityListener)
+            liveSubtitleController.onPlaybackStarted()
+        } else {
+            liveSubtitleController.onPlaybackStopped()
+        }
     }
 
     /** 安全释放单个 ExoPlayer：吞掉异常，避免销毁/异常态下 release 抛错中断后续逻辑 */
@@ -767,6 +878,7 @@ class PlayerEngine(private val context: Context) {
     fun selectSubtitle(option: SubtitleOption?) {
         // 用户手动选过字幕后，本轮不再自动下载/切换外挂字幕，尊重用户选择
         autoSubtitleEnabled = false
+        subtitleManuallySet = true
         autoSubtitleJob?.cancel()
         autoSubtitleJob = null
         val player = playerFlow.value ?: return
@@ -1377,7 +1489,9 @@ class PlayerEngine(private val context: Context) {
             }
         } else MediaCodecSelector.DEFAULT
 
-        val renderersFactory = DefaultRenderersFactory(context)
+        // 实时字幕旁路取音：每个候选 player 一个 ownerRef，只有胜出者会被 PcmTapBus 接收
+        val asrOwnerRef = AtomicReference<Any?>(null)
+        val renderersFactory = AsrRenderersFactory(context, asrOwnerRef)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setMediaCodecSelector(mediaCodecSelector)
             // 首选解码器初始化失败时，继续尝试设备上其它 MediaCodec 实现（老设备常有多个）
@@ -1398,8 +1512,8 @@ class PlayerEngine(private val context: Context) {
                 }
             )
             .build()
-
-        // 自适应码率（ABR）：信号差自动降分辨率，信号好自动升分辨率
+        // 处理器在 AudioSink 创建时即被注入，这里把 player 实例回填给旁路门控
+        asrOwnerRef.set(p)
         // - 新设备上限 1080p / 10Mbps；老设备上限 720p / 4Mbps（解码能力弱，降级保流畅）
         // - 允许降到任意低码率，保证流畅
         // - 不强制最低/最高，由 ExoPlayer 根据实时带宽自适应
@@ -2446,6 +2560,7 @@ class PlayerEngine(private val context: Context) {
         stopAvSyncWatcher()
         safeRelease(player)
         setPlayerRef(null)
+        liveSubtitleController.onPlaybackStopped()
         sharedSurface = null
         updateState(
             isLoading = false,
@@ -2475,6 +2590,8 @@ class PlayerEngine(private val context: Context) {
         setPlayerRef(null)
         sharedSurface = null
         playlist = emptyList()
+        // 释放实时字幕引擎（模型文件保留，下次开启无需重新下载）
+        liveSubtitleController.release()
         // 彻底取消内部协程作用域，避免离开播放界面后仍有挂起任务持有资源
         scope.cancel()
     }
