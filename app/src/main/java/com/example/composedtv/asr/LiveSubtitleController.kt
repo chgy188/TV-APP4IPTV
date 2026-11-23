@@ -48,6 +48,42 @@ class LiveSubtitleController(context: Context) {
     /** 上一句已确认文本，用于剪掉 partial 里重复的结尾 */
     private var lastFinal: String = ""
 
+    // ===== 下载进度/速度显示（慢链路时能看出到底在动还是在卡） =====
+    private var dlBytesAt = 0L
+    private var dlTimeAt = 0L
+    private var dlSpeedBps = 0L
+
+    private fun resetDownloadMeter() {
+        dlBytesAt = 0L
+        dlTimeAt = 0L
+        dlSpeedBps = 0L
+    }
+
+    /** 生成「正在下载 xxx 12.3/41 MB · 320 KB/s」文案，回调过密时按 600ms 节流 */
+    private fun downloadText(spec: AsrModelSpec, done: Long, total: Long): String {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (dlTimeAt == 0L) {
+            dlTimeAt = now
+            dlBytesAt = done
+        } else {
+            val dt = now - dlTimeAt
+            if (dt >= 600L) {
+                val inst = (done - dlBytesAt) * 1000L / dt
+                if (inst > 0L) dlSpeedBps = inst
+                dlBytesAt = done
+                dlTimeAt = now
+            }
+        }
+        val doneMb = String.format("%.1f", done / 1048576.0)
+        val totalMb = String.format("%.0f", total / 1048576.0)
+        val speed = when {
+            dlSpeedBps <= 0L -> ""
+            dlSpeedBps < 1024L -> " · ${dlSpeedBps} B/s"
+            else -> " · ${dlSpeedBps / 1024L} KB/s"
+        }
+        return "正在下载 ${spec.label} $doneMb/$totalMb MB$speed"
+    }
+
     /** 媒体时钟：读取播放器当前位置（毫秒），由 PlayerEngine 注入 */
     @Volatile
     private var mediaClock: () -> Long = { -1L }
@@ -139,18 +175,23 @@ class LiveSubtitleController(context: Context) {
         scope.launch {
             val spec = AsrModelCatalog.spec(resolveKind())
             try {
+                resetDownloadMeter()
                 store.ensure(
                     spec = spec,
                     onProgress = { pct ->
                         _ui.update {
                             it.copy(
                                 downloading = true,
-                                downloadPercent = pct,
-                                statusText = "正在下载 ${spec.label} $pct%"
+                                downloadPercent = pct
                             )
                         }
                     },
-                    shouldContinue = { isActive }
+                    shouldContinue = { isActive },
+                    onBytes = { done, total ->
+                        _ui.update {
+                            it.copy(downloading = true, statusText = downloadText(spec, done, total))
+                        }
+                    }
                 )
                 _ui.update {
                     it.copy(modelReady = true, downloading = false, downloadPercent = -1, statusText = "模型已就绪")
@@ -207,6 +248,7 @@ class LiveSubtitleController(context: Context) {
             } catch (c: CancellationException) {
                 // 被新一轮启动/停止取消：静默
             } catch (t: Throwable) {
+                Log.e("AsrCtrl", "启动失败: ${t.javaClass.simpleName}: ${t.message}", t)
                 _ui.update {
                     it.copy(
                         active = false,
@@ -230,6 +272,11 @@ class LiveSubtitleController(context: Context) {
         }
         currentKind = kind
         val spec = AsrModelCatalog.spec(kind)
+        Log.d(
+            "AsrCtrl",
+            "开始启动 kind=$kind sdk=${profile.sdkInt} abis=${profile.abis} mem=${profile.totalMemoryMb}MB " +
+                "spec=${spec.dirName} ready=${store.isReady(spec)}"
+        )
 
         _ui.update {
             it.copy(
@@ -241,18 +288,16 @@ class LiveSubtitleController(context: Context) {
             )
         }
 
+        resetDownloadMeter()
         val dir = store.ensure(
             spec = spec,
             onProgress = { pct ->
-                _ui.update {
-                    it.copy(
-                        downloading = true,
-                        downloadPercent = pct,
-                        statusText = "正在下载 ${spec.label} $pct%"
-                    )
-                }
+                _ui.update { it.copy(downloading = true, downloadPercent = pct) }
             },
-            shouldContinue = { selfJob?.isActive == true }
+            shouldContinue = { selfJob?.isActive == true },
+            onBytes = { done, total ->
+                _ui.update { it.copy(downloading = true, statusText = downloadText(spec, done, total)) }
+            }
         )
 
         _ui.update {
@@ -274,18 +319,18 @@ class LiveSubtitleController(context: Context) {
                 kind = AsrEngineKind.VOSK
                 currentKind = kind
                 val voskSpec = AsrModelCatalog.spec(kind)
+                resetDownloadMeter()
                 val voskDir = store.ensure(
                     spec = voskSpec,
                     onProgress = { pct ->
-                        _ui.update {
-                            it.copy(
-                                downloading = true,
-                                downloadPercent = pct,
-                                statusText = "正在下载 ${voskSpec.label} $pct%"
-                            )
-                        }
+                        _ui.update { it.copy(downloading = true, downloadPercent = pct) }
                     },
-                    shouldContinue = { selfJob?.isActive == true }
+                    shouldContinue = { selfJob?.isActive == true },
+                    onBytes = { done, total ->
+                        _ui.update {
+                            it.copy(downloading = true, statusText = downloadText(voskSpec, done, total))
+                        }
+                    }
                 )
                 _ui.update { it.copy(downloading = false, downloadPercent = -1, modelReady = true) }
                 startedEngine = startEngine(VoskAsrEngine(voskDir))
@@ -445,19 +490,13 @@ class LiveSubtitleController(context: Context) {
     private fun stopInternal() {
         startJob?.cancel()
         startJob = null
-        consumerJob?.cancel()
-        consumerJob = null
         clearJob?.cancel()
         clearJob = null
         PcmTapBus.stopCapture()
+        val consumer = consumerJob
+        consumerJob = null
         val e = engine
         engine = null
-        if (e != null) {
-            try {
-                e.release()
-            } catch (_: Throwable) {
-            }
-        }
         currentKind = null
         _ui.update {
             it.copy(
@@ -467,6 +506,12 @@ class LiveSubtitleController(context: Context) {
                 downloading = false,
                 downloadPercent = -1
             )
+        }
+        // 关键：先让喂 PCM 的协程真正退出，再释放原生识别器。
+        // 否则 feed 的 JNI 调用与 release 撞在一起会 SIGABRT（极米 H1S 上实测过一次硬崩）。
+        scope.launch {
+            runCatching { consumer?.join() }
+            if (e != null) runCatching { e.release() }
         }
     }
 

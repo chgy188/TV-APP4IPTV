@@ -119,7 +119,11 @@ object AsrModelCatalog {
         requiredFiles = listOf("am/final.mdl", "conf/model.conf"),
         zipSize = 41_205_931L,
         zipSha256 = "30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498",
+        // 源顺序：国内优先。
+        // hf-mirror 上是同一份官方包的镜像（大小/SHA-256 均与 alphacephei 官方一致，实测 1.2MB/s），
+        // alphacephei 官方源在国内常只有 20KB/s 级别（40MB 要半小时），只作兜底。
         zipUrls = listOf(
+            "https://hf-mirror.com/rhasspy/vosk-models/resolve/main/en/vosk-model-small-en-us-0.15.zip",
             "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
         ),
         zipRootDir = "vosk-model-small-en-us-0.15"

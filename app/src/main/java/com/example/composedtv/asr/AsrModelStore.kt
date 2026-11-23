@@ -1,7 +1,9 @@
 package com.example.composedtv.asr
 
 import android.content.Context
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -12,7 +14,6 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.security.MessageDigest
-import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
 import kotlin.coroutines.cancellation.CancellationException
 
@@ -25,18 +26,25 @@ import kotlin.coroutines.cancellation.CancellationException
  */
 class AsrModelStore(context: Context) {
 
-    private val root = File(context.filesDir, "asr_models")
+    private val appContext = context.applicationContext
+    private val root = File(appContext.filesDir, "asr_models")
     private val tmpRoot = File(root, ".tmp")
     private val mutex = Mutex()
 
-    private val client: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
-            .writeTimeout(60, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-            .build()
-    }
+    // 老设备（Android 5.1）系统根证书里没有新版 CA，必须用内置根证书的 TrustManager，
+    // 否则 HTTPS 握手直接失败：Trust anchor for certification path not found
+    private val client: OkHttpClient by lazy { CompatTls.newClient(appContext) }
+
+    /**
+     * 直连兜底客户端（忽略系统代理）。
+     *
+     * 场景：用户给电视配了 HTTP 代理，代理做了 HTTPS 中间人 →
+     * 证书链既不在系统根也不在内置根里，握手必失败；而同一网络直连往往是通的。
+     * 所以每个源都先走系统默认（可能带代理），失败后再直连重试一次。
+     */
+    private val directClient: OkHttpClient by lazy { CompatTls.newClient(appContext, ignoreSystemProxy = true) }
+
+    private val clients: List<OkHttpClient> by lazy { listOf(client, directClient) }
 
     fun dirOf(spec: AsrModelSpec): File = File(root, spec.dirName)
 
@@ -49,19 +57,22 @@ class AsrModelStore(context: Context) {
     suspend fun ensure(
         spec: AsrModelSpec,
         onProgress: (Int) -> Unit = {},
-        shouldContinue: () -> Boolean = { true }
+        shouldContinue: () -> Boolean = { true },
+        /** 已下载字节 / 总字节，用于显示 MB 进度与速度 */
+        onBytes: (Long, Long) -> Unit = { _, _ -> }
     ): File = withContext(Dispatchers.IO) {
         mutex.withLock {
             val dir = dirOf(spec)
             if (readyCheck(spec, dir)) {
                 onProgress(100)
+                onBytes(spec.totalBytes, spec.totalBytes)
                 return@withLock dir
             }
             root.mkdirs()
             deleteRecursively(dir)
             when (spec) {
-                is AsrModelSpec.RemoteFiles -> installFiles(spec, dir, onProgress, shouldContinue)
-                is AsrModelSpec.RemoteZip -> installZip(spec, dir, onProgress, shouldContinue)
+                is AsrModelSpec.RemoteFiles -> installFiles(spec, dir, onProgress, onBytes, shouldContinue)
+                is AsrModelSpec.RemoteZip -> installZip(spec, dir, onProgress, onBytes, shouldContinue)
             }
             if (!readyCheck(spec, dir)) throw IOException("模型安装后校验失败：${spec.label}")
             onProgress(100)
@@ -81,15 +92,16 @@ class AsrModelStore(context: Context) {
 
     // ===== 单文件模型 =====
 
-    private fun installFiles(
+    private suspend fun installFiles(
         spec: AsrModelSpec.RemoteFiles,
         destDir: File,
         onProgress: (Int) -> Unit,
+        onBytes: (Long, Long) -> Unit,
         shouldContinue: () -> Boolean
     ) {
         val tmp = File(tmpRoot, spec.dirName)
-        deleteRecursively(tmp)
-        tmp.mkdirs()
+        // 不要每次清空：已下完的单文件保留，失败重试只补没下完的那部分
+        if (!tmp.isDirectory) tmp.mkdirs()
 
         var done = 0L
         val total = spec.totalBytes.coerceAtLeast(1L)
@@ -100,10 +112,17 @@ class AsrModelStore(context: Context) {
                 lastPercent = percent
                 onProgress(percent)
             }
+            onBytes(deltaBase + current, total)
         }
 
         for (file in spec.files) {
             val target = File(tmp, file.name)
+            // 文件级续传：这个文件已经下满就跳过
+            if (target.isFile && target.length() == file.size) {
+                done += file.size
+                report(done, 0)
+                continue
+            }
             downloadWithFallback(
                 urls = file.urls,
                 dest = target,
@@ -126,14 +145,15 @@ class AsrModelStore(context: Context) {
 
     // ===== 压缩包模型（Vosk） =====
 
-    private fun installZip(
+    private suspend fun installZip(
         spec: AsrModelSpec.RemoteZip,
         destDir: File,
         onProgress: (Int) -> Unit,
+        onBytes: (Long, Long) -> Unit,
         shouldContinue: () -> Boolean
     ) {
         val tmpZip = File(tmpRoot, spec.dirName + ".zip.part")
-        deleteRecursively(tmpZip)
+        val total = spec.zipSize.coerceAtLeast(1L)
         var lastPercent = -1
         downloadWithFallback(
             urls = spec.zipUrls,
@@ -141,11 +161,12 @@ class AsrModelStore(context: Context) {
             expectedSize = spec.zipSize,
             expectedSha256 = spec.zipSha256,
             onBytes = { cur ->
-                val percent = ((cur * 100) / spec.zipSize.coerceAtLeast(1L)).toInt().coerceIn(0, 90)
+                val percent = ((cur * 100) / total).toInt().coerceIn(0, 90)
                 if (percent != lastPercent) {
                     lastPercent = percent
                     onProgress(percent)
                 }
+                onBytes(cur, total)
             },
             shouldContinue = shouldContinue
         )
@@ -193,7 +214,7 @@ class AsrModelStore(context: Context) {
 
     // ===== 下载与校验 =====
 
-    private fun downloadWithFallback(
+    private suspend fun downloadWithFallback(
         urls: List<String>,
         dest: File,
         expectedSize: Long,
@@ -202,63 +223,125 @@ class AsrModelStore(context: Context) {
         shouldContinue: () -> Boolean
     ) {
         var lastError: Throwable? = null
+        var attemptNo = 0
         for (url in urls) {
+            for (attempt in 1..MAX_ATTEMPTS_PER_URL) {
+                if (!shouldContinue()) throw CancellationException("模型下载已取消")
+                attemptNo++
+                try {
+                    downloadResume(url, dest, expectedSize, onBytes, shouldContinue)
+                    if (expectedSize > 0 && dest.length() != expectedSize) {
+                        throw IOException("大小校验失败：${dest.length()} / $expectedSize")
+                    }
+                    if (!expectedSha256.isNullOrBlank()) {
+                        val actual = sha256OfFile(dest)
+                        if (!actual.equals(expectedSha256, ignoreCase = true)) {
+                            dest.delete()
+                            throw IOException("SHA-256 校验失败：$actual")
+                        }
+                        Log.d(TAG, "模型下载完成并校验通过：${dest.name} ${dest.length()}B")
+                    }
+                    return
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (t: Throwable) {
+                    lastError = t
+                    Log.w(
+                        TAG,
+                        "下载失败 #$attemptNo url=$url 已有=${dest.length()}B -> " +
+                            "${t.javaClass.simpleName}: ${t.message}"
+                    )
+                    // 已下满但校验/断尾异常：这份数据是脏的，删掉整包重来
+                    if (expectedSize > 0 && dest.length() >= expectedSize) dest.delete()
+                    onBytes(dest.length())
+                    if (attempt < MAX_ATTEMPTS_PER_URL) delay(RETRY_BACKOFF_MS * attempt)
+                }
+            }
+        }
+        val keptMb = String.format("%.1f", dest.length() / 1048576.0)
+        throw IOException(
+            "模型下载失败：${lastError?.message ?: "网络不可用"}（已保留 ${keptMb}MB，重试会续传）",
+            lastError
+        )
+    }
+
+    /** 单次连接：从 dest 现有长度开始 Range 续传；失败只保留 .part，下次接着下 */
+    private fun downloadResume(
+        url: String,
+        dest: File,
+        expectedSize: Long,
+        onBytes: (Long) -> Unit,
+        shouldContinue: () -> Boolean
+    ) {
+        val have = if (dest.exists()) dest.length() else 0L
+        if (expectedSize > 0 && have >= expectedSize) return
+        dest.parentFile?.mkdirs()
+
+        val builder = Request.Builder()
+            .url(url)
+            // hf-mirror 对无 UA 的请求偶发 403
+            .header("User-Agent", "Mozilla/5.0 (Android TV; ComposedTV)")
+        if (have > 0L) builder.header("Range", "bytes=$have-")
+        val request = builder.build()
+        Log.d(TAG, "开始下载 续传起点=${have}B / $expectedSize url=$url")
+
+        var lastError: Throwable? = null
+        for (c in clients) {
             try {
-                onBytes(0)
-                downloadOne(url, dest, expectedSize, expectedSha256, onBytes, shouldContinue)
+                c.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) throw IOException("HTTP ${response.code} $url")
+                    val body = response.body ?: throw IOException("空响应 $url")
+                    // 206 = 服务器接受续传；200 = 不支持 Range，只能整包重下
+                    val append = have > 0L && response.code == 206
+                    var written = if (append) have else 0L
+                    dest.parentFile?.mkdirs()
+                    FileOutputStream(dest, append).use { output ->
+                        body.byteStream().use { input ->
+                            val buf = ByteArray(64 * 1024)
+                            while (true) {
+                                if (!shouldContinue()) throw CancellationException("模型下载已取消")
+                                val n = input.read(buf)
+                                if (n <= 0) break
+                                output.write(buf, 0, n)
+                                written += n
+                                onBytes(written)
+                            }
+                        }
+                    }
+                    if (expectedSize > 0 && written < expectedSize) {
+                        throw IOException("连接提前断开：$written / $expectedSize")
+                    }
+                }
+                Log.d(TAG, "下载连接成功（${if (c === directClient) "直连" else "系统代理/默认"}）$url")
                 return
             } catch (c: CancellationException) {
                 throw c
             } catch (t: Throwable) {
                 lastError = t
-                dest.delete()
-                onBytes(0)
+                Log.w(TAG, "连接失败（${if (c === directClient) "直连" else "系统代理/默认"}）：${t.message}")
             }
         }
-        throw IOException("模型下载失败：${lastError?.message ?: "网络不可用"}", lastError)
+        throw lastError ?: IOException("无法连接 $url")
     }
 
-    private fun downloadOne(
-        url: String,
-        dest: File,
-        expectedSize: Long,
-        expectedSha256: String?,
-        onBytes: (Long) -> Unit,
-        shouldContinue: () -> Boolean
-    ) {
-        val request = Request.Builder()
-            .url(url)
-            // hf-mirror 对无 UA 的请求偶发 403
-            .header("User-Agent", "Mozilla/5.0 (Android TV; ComposedTV)")
-            .build()
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) throw IOException("HTTP ${response.code} $url")
-            val body = response.body ?: throw IOException("空响应 $url")
-            val digest = MessageDigest.getInstance("SHA-256")
-            var written = 0L
-            dest.parentFile?.mkdirs()
-            FileOutputStream(dest).use { output ->
-                body.byteStream().use { input ->
-                    val buf = ByteArray(64 * 1024)
-                    while (true) {
-                        if (!shouldContinue()) throw CancellationException("模型下载已取消")
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        output.write(buf, 0, n)
-                        digest.update(buf, 0, n)
-                        written += n
-                        onBytes(written)
-                    }
-                }
-            }
-            val actualSha = sha256Hex(digest.digest())
-            if (expectedSize > 0 && written != expectedSize) {
-                throw IOException("大小校验失败：$written / $expectedSize")
-            }
-            if (!expectedSha256.isNullOrBlank() && !actualSha.equals(expectedSha256, ignoreCase = true)) {
-                throw IOException("SHA-256 校验失败：$actualSha")
+    private fun sha256OfFile(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        FileInputStream(file).use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                digest.update(buf, 0, n)
             }
         }
+        return sha256Hex(digest.digest())
+    }
+
+    private companion object {
+        private const val TAG = "AsrStore"
+        /** 每个源最多试几次（每次失败都接着已下的字节续传） */
+        private const val MAX_ATTEMPTS_PER_URL = 4
+        private const val RETRY_BACKOFF_MS = 2_000L
     }
 
     private fun readyCheck(spec: AsrModelSpec, dir: File): Boolean {

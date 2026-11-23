@@ -26,6 +26,11 @@ class VoskAsrEngine(private val modelDir: File) : AsrEngine {
         recognizer = Recognizer(m, 16_000f).also { it.setWords(false) }
     }
 
+    /**
+     * 必须与 [release] 互斥：feed 里是 JNI 原生调用，
+     * 若一边 acceptWaveForm 一边 close() 原生句柄，会直接 SIGABRT（Android 5.1 上是硬崩，无 Java 栈）。
+     */
+    @Synchronized
     override fun feed(samples: ShortArray, length: Int) {
         val r = recognizer ?: return
         val chunk = if (length == samples.size) samples else samples.copyOf(length)
