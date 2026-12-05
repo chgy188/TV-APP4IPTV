@@ -5,6 +5,8 @@ import android.content.SharedPreferences
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -71,11 +73,19 @@ object ApiClient {
 
     private val JSON = "application/json; charset=utf-8".toMediaType()
 
+    // 2.5GB 电视盒上，节目列表页多个协程并发拉源/频道/收藏/海报，OkHttp 默认的
+    // maxRequests=64 + 64 条空闲连接会让 native 虚拟内存暴涨，触发 MTK LMK 杀前台。
+    // 严格限制并发与连接数：API 请求都是小 JSON，4 并发/4 空闲连接足够。
     private val client = OkHttpClient.Builder()
+        .dispatcher(Dispatcher().apply {
+            maxRequests = 4
+            maxRequestsPerHost = 4
+        })
+        .connectionPool(ConnectionPool(4, 30, TimeUnit.SECONDS))
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .callTimeout(30, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(true)
+        .retryOnConnectionFailure(false)
         .build()
 
     fun init(context: Context) {
@@ -283,7 +293,15 @@ object ApiClient {
     /* ====================== 内存缓存 ====================== */
     private var cachedPublicSources: List<ApiSource>? = null
     private var cachedMySources: List<ApiSource>? = null
-    private val cachedChannels = mutableMapOf<String, List<ApiChannel>>()
+    /**
+     * 各源频道列表的内存缓存。电视盒内存有限，最多保留 1 个源；
+     * 访问顺序即 LRU，超限淘汰最久未用的源，避免多源全量频道长期驻留。
+     */
+    private val cachedChannels = object : LinkedHashMap<String, List<ApiChannel>>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<ApiChannel>>?): Boolean {
+            return size > 1
+        }
+    }
     private var cachedFavorites: List<ApiFavorite>? = null
 
     fun invalidateCache(channels: Boolean = false, favorites: Boolean = false, sources: Boolean = false) {

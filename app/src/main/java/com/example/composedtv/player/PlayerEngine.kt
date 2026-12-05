@@ -44,11 +44,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import okhttp3.Cache
 import okhttp3.ConnectionPool
 import okhttp3.ConnectionSpec
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.TlsVersion
 import java.io.File
@@ -123,6 +127,12 @@ data class PlayerState(
  */
 class PlayerEngine(private val context: Context) {
 
+    init {
+        // playHttpClient 是 companion 的 lazy 单例，拿不到实例 context；
+        // 这里把应用缓存目录注入，供其创建有上限的 HTTP 缓存。
+        httpCacheDir = java.io.File(context.applicationContext.cacheDir, "http_play")
+    }
+
     // ===== 实时英文字幕（旁路取音 → 离线识别，不依赖麦克风）=====
     private val liveSubtitleController = LiveSubtitleController(context)
     /** 供 PlayerScreen 订阅的实时字幕状态 */
@@ -143,6 +153,8 @@ class PlayerEngine(private val context: Context) {
 
     companion object {
         private const val TAG = "PlayerEngine"
+        /** 由实例 init 注入的应用缓存目录，供 playHttpClient 创建 HTTP 缓存 */
+        private lateinit var httpCacheDir: java.io.File
         /** 老设备（Android 6.0.1 及以下，如海信老电视）适配阈值：降级为单路顺序播放，避免双路解码卡顿 */
         private const val LEGACY_SDK_MAX = 23
         private val BROWSER_UA =
@@ -162,11 +174,16 @@ class PlayerEngine(private val context: Context) {
             val tlsSpec = ConnectionSpec.Builder(ConnectionSpec.MODERN_TLS)
                 .tlsVersions(TlsVersion.TLS_1_3, TlsVersion.TLS_1_2)
                 .build()
+            // 限制并发请求数：OkHttp 默认 64，电视盒上多路分片并发会放大内存与线程开销。
+            val dispatcher = Dispatcher().apply { maxRequests = 8; maxRequestsPerHost = 6 }
+            val playCache = Cache(httpCacheDir, 32 * 1024 * 1024) // 32MB 上限，复用 HLS 分片、避免重复下载
             OkHttpClient.Builder()
                 .connectionSpecs(listOf(tlsSpec, ConnectionSpec.CLEARTEXT))
                 .connectTimeout(15, TimeUnit.SECONDS)
                 .readTimeout(45, TimeUnit.SECONDS)   // 切片下载半路卡住时给更长的续传窗口，抗抖动
                 .connectionPool(ConnectionPool(8, 30, TimeUnit.SECONDS))
+                .dispatcher(dispatcher)
+                .cache(playCache)
                 // 快速失败：关闭 OkHttp 自动重连，死连接 / 握手失败立即抛错（分段重试交给 Media3
                 // 的 LenientLoadErrorHandlingPolicy），避免"永久缓冲"掩盖真实错误让用户以为在加载。
                 .retryOnConnectionFailure(false)
@@ -284,16 +301,203 @@ class PlayerEngine(private val context: Context) {
     /** 本轮是否允许自动字幕：用户手动选过字幕后不再自动干预（尊重用户选择） */
     private var autoSubtitleEnabled = true
 
+    // ===== 在线中文字幕·备播期前置注入 + 应用层叠加（低内存盒安全链路）=====
+    // 取证结论：对运行中的 player 再 setMediaItem(带字幕) 会整体重建 MediaSource，
+    // MTK 解码器 flush→释放→重配，内核 vdec_fb(~161MB) 在缓冲池紧绷时直接击穿
+    // lowmemorykiller reserved 水位。新链路把字幕动作全部挪到 prepare 之前或纯 UI 叠加：
+    // - playCurrent 意图出现即并行搜索下载 SRT（IO 线程，不碰 player）；
+    // - createCandidatePlayer 构建 MediaItem 时若已就绪 → 随首次 prepare 一次性注入（零额外解码配置）；
+    // - 起播后才就绪 → OverlaySubtitleController 应用层渲染（player 零操作）；
+    // - 仅大内存设备允许播放中 setMediaItem 兜底挂载（旧行为）。
+    /** 在线字幕模式：AUTO 自动 / MANUAL 仅 CC 菜单手动触发 / OFF 关闭 */
+    enum class OnlineSubtitleMode { AUTO, MANUAL, OFF }
+
+    private var onlineSubtitleMode = OnlineSubtitleMode.AUTO
+
+    /** 备播期预取状态：按内容 URL 配对（不用切台令牌——22:25 取证证明令牌错位会让结果永远作废） */
+    @Volatile private var prefetchedSubtitleFile: File? = null
+    @Volatile private var prefetchedSubtitleQuotaHint: String? = null
+    /** 预取成功：该 URL 的字幕文件已就绪，可随 prepare 注入 */
+    @Volatile private var prefetchValidForUrl: String? = null
+    /** 预取确认"无结果/配额受限"：autoLoad 不再重复搜索，直接走回退提示 */
+    @Volatile private var prefetchFailedKey: String? = null
+    /** 在途预取的 URL：同一内容绝不并行两份全量搜索（22:25 死亡取证：双搜索+重开流压垮内存） */
+    @Volatile private var prefetchInFlightUrl: String? = null
+    /** 当前内容最终采用的字幕文件（prepare 注入成功或叠加加载后置此值，供重试判定） */
+    private var pendingSubtitleFile: File? = null
+    private var subtitlePrefetchJob: Job? = null
+
+    // ===== 字幕内存闸门（低内存盒取证：字幕链路与起播并发时进程被 lmkd 直杀）=====
+    /** 低内存盒：起播后延迟这么久才开始搜字幕，先让解码器/缓冲把内存站住 */
+    private val subtitleStartupGuardMs: Long get() = if (lowMemBox) 6_000L else 1_000L
+    /** 全局同一时刻只允许一个在线字幕搜索（预取 / 自动 / 手动三入口共用） */
+    private val subtitleSearchLock = Any()
+    @Volatile private var subtitleSearchRunning = false
+    /** 系统内存告警时置位：本轮播放不再自动搜字幕，直到切台 */
+    @Volatile private var subtitleSearchSuppressed = false
+
+    private fun tryAcquireSubtitleSearch(): Boolean = synchronized(subtitleSearchLock) {
+        if (subtitleSearchRunning) {
+            Log.d(TAG, "已有字幕搜索在途，跳过本次（单任务闸门）")
+            false
+        } else {
+            subtitleSearchRunning = true
+            true
+        }
+    }
+
+    private fun releaseSubtitleSearch() = synchronized(subtitleSearchLock) {
+        subtitleSearchRunning = false
+    }
+
+    /** 字幕链路内存水位埋点：java 堆 + 原生堆，用于确认暴涨发生在哪一步 */
+    private fun logSubtitleMem(stage: String, contentKey: String) {
+        val rt = Runtime.getRuntime()
+        val javaUsedMb = (rt.totalMemory() - rt.freeMemory()) / 1024 / 1024
+        val javaMaxMb = rt.maxMemory() / 1024 / 1024
+        val nativeMb = android.os.Debug.getNativeHeapAllocatedSize() / 1024 / 1024
+        Log.d(
+            TAG,
+            "字幕内存[$stage] java=${javaUsedMb}/${javaMaxMb}MB native=${nativeMb}MB " +
+                "lowMemBox=$lowMemBox content=${contentKey.takeLast(32)}"
+        )
+    }
+
+    /** 应用层在线字幕控制器 + 对外文本流（PlayerScreen 订阅渲染） */
+    val overlaySubtitle = OverlaySubtitleController()
+    val onlineSubtitleText: StateFlow<String> get() = overlaySubtitle.text
+
+    private val _overlayGate = kotlinx.coroutines.flow.MutableStateFlow(true)
+
+    /**
+     * 叠加字幕是否允许显示。
+     *
+     * 低内存盒走的是应用层叠加渲染（overlay），不是 ExoPlayer 的文字轨，所以
+     * 「字幕来源选关闭」只禁用 TRACK_TYPE_TEXT 是不够的 —— 2026-12-05 用户反馈：
+     * 设置和控制条都显示「关闭字幕」，屏幕上仍有中文字幕。
+     */
+    val overlaySubtitleAllowed: StateFlow<Boolean> = _overlayGate.asStateFlow()
+
+    /** 重算叠加字幕闸门；不允许时立刻撤下叠加层并作废预取，避免"关了还在显示" */
+    private fun refreshOverlayGate() {
+        val allow = subtitleSource == com.example.composedtv.viewmodel.SubtitleSource.EMBEDDED &&
+            onlineSubtitleMode != OnlineSubtitleMode.OFF
+        _overlayGate.value = allow
+        if (!allow) {
+            overlaySubtitle.clear()
+            pendingSubtitleFile = null
+            subtitlePrefetchJob?.cancel()
+            subtitlePrefetchJob = null
+            Log.d(TAG, "叠加字幕已撤下: source=$subtitleSource onlineMode=$onlineSubtitleMode")
+        }
+    }
+
+    /**
+     * 备播期字幕预取：与冷却/连接握手并行执行（搜索全程 2~9s < 慢线 MKV 的 15~35s 起播耗时，
+     * 天然能在 prepare 前赶上；缓存命中则更快）。任何失败都静默降级，不影响起播。
+     */
+    private fun prefetchOnlineSubtitle(item: PlaylistItem) {
+        if (onlineSubtitleMode != OnlineSubtitleMode.AUTO) return
+        if (isLiveStream || item.forceDirect) return
+        if (subtitleSearchSuppressed) {
+            Log.d(TAG, "内存告警后本轮播放不再自动搜字幕，跳过预取")
+            return
+        }
+        if (item.url.isBlank() || item.name.isBlank()) return
+        // 同一内容已在途或已就绪：绝不并行第二份搜索（22:25 取证：双份全量搜索+重开流压垮内存）
+        if (prefetchInFlightUrl == item.url || prefetchValidForUrl == item.url) return
+        val contentKey = item.url
+        val rawTitle = item.name
+        prefetchedSubtitleFile = null
+        prefetchedSubtitleQuotaHint = null
+        prefetchValidForUrl = null
+        prefetchFailedKey = null
+        prefetchInFlightUrl = contentKey
+        subtitlePrefetchJob?.cancel()
+        subtitlePrefetchJob = scope.launch(Dispatchers.IO) {
+            try {
+                // 低内存盒：先让起播把解码器/缓冲内存站住，再来搜字幕，避免两者峰值叠加
+                val guard = subtitleStartupGuardMs
+                if (guard > 0) delay(guard)
+                if (currentPlayingUrl != contentKey || subtitleSearchSuppressed) {
+                    Log.d(TAG, "字幕预取取消（内容已变化或已抑制）: $contentKey")
+                    withContext(Dispatchers.Main) {
+                        if (prefetchInFlightUrl == contentKey) prefetchInFlightUrl = null
+                    }
+                    return@launch
+                }
+                if (!tryAcquireSubtitleSearch()) {
+                    withContext(Dispatchers.Main) {
+                        if (prefetchInFlightUrl == contentKey) prefetchInFlightUrl = null
+                    }
+                    return@launch
+                }
+                val result = try {
+                    logSubtitleMem("预取开始", contentKey)
+                    OnlineSubtitleClient.findChineseSubtitle(context, contentKey, rawTitle)
+                } finally {
+                    logSubtitleMem("预取结束", contentKey)
+                    releaseSubtitleSearch()
+                }
+                val hint = OnlineSubtitleClient.consumeHint()
+                withContext(Dispatchers.Main) {
+                    // 按 URL 判定是否仍是当前内容（切台后 currentPlayingUrl 已变化）
+                    if (currentPlayingUrl != contentKey) {
+                        Log.d(TAG, "字幕预取结果作废（内容已变化）: $contentKey")
+                    } else if (result == null) {
+                        Log.d(TAG, "字幕预取：未找到在线中文字幕 hint=$hint")
+                        prefetchedSubtitleQuotaHint = hint
+                        prefetchFailedKey = contentKey
+                    } else {
+                        prefetchedSubtitleFile = result.file
+                        prefetchedSubtitleQuotaHint = hint
+                        prefetchValidForUrl = contentKey
+                        Log.d(TAG, "字幕预取完成: ${result.file.name}")
+                    }
+                    if (prefetchInFlightUrl == contentKey) prefetchInFlightUrl = null
+                }
+            } catch (t: kotlinx.coroutines.CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                Log.w(TAG, "字幕预取异常: ${t.message}")
+                withContext(Dispatchers.Main) {
+                    if (prefetchInFlightUrl == contentKey) prefetchInFlightUrl = null
+                }
+            }
+        }
+    }
+
     /** 把设置抽屉里的值同步进 engine（PlaybackSettings 定义在 PlayerViewModel） */
     fun applyPlaybackSettings(s: com.example.composedtv.viewmodel.PlaybackSettings) {
         directTimeoutMs = s.directTimeoutMs
         proxyTimeoutMs = s.proxyTimeoutMs
         smoothPriority = s.smoothPriority
         autoAvSync = s.autoAvSync
+        // 在线中文字幕三态：切换即时生效；关/手动时清掉叠加层并作废进行中的预取
+        val mode = com.example.composedtv.viewmodel.OnlineSubtitleSettingMode.fromValue(s.onlineSubtitleMode)
+        val newOnlineMode = when (mode) {
+            com.example.composedtv.viewmodel.OnlineSubtitleSettingMode.AUTO -> OnlineSubtitleMode.AUTO
+            com.example.composedtv.viewmodel.OnlineSubtitleSettingMode.MANUAL -> OnlineSubtitleMode.MANUAL
+            com.example.composedtv.viewmodel.OnlineSubtitleSettingMode.OFF -> OnlineSubtitleMode.OFF
+        }
+        if (newOnlineMode != onlineSubtitleMode) {
+            onlineSubtitleMode = newOnlineMode
+            if (newOnlineMode != OnlineSubtitleMode.AUTO) {
+                subtitlePrefetchJob?.cancel()
+                overlaySubtitle.clear()
+            } else {
+                // 切回自动：当前内容还没用上在线字幕则补一轮预取+兜底
+                scheduleOnlineSubtitleForCurrentContent()
+            }
+        }
         // 实时英文字幕：开关 / 引擎选择即时生效（播放中切换会自动重启识别）
         liveSubtitleController.configure(s.liveSubtitleEnabled, s.asrEngineMode)
         // 字幕来源三选一：内置 / 实时识别 / 关闭，互斥，避免同屏两套字幕
-        applySubtitleSource(s.subtitleSource)
+        // 字幕来源只在真的变化时下发：运行中重复下发同一个值会触发解码器重配（见 applySubtitleSourceTo 注释）
+        if (s.subtitleSource != lastSubtitleSourceSetting) {
+            lastSubtitleSourceSetting = s.subtitleSource
+            applySubtitleSource(s.subtitleSource)
+        }
         DebugDiagnostics.setEnv(isLegacyDevice(), s.rendererMode.name)
         Log.d(TAG, "applyPlaybackSettings: direct=${directTimeoutMs} proxy=${proxyTimeoutMs} legacy=${isLegacyDevice()}")
     }
@@ -301,6 +505,9 @@ class PlayerEngine(private val context: Context) {
     /** 当前字幕来源（新建 / 胜出的 player 都要按它设置文字轨开关） */
     private var subtitleSource: com.example.composedtv.viewmodel.SubtitleSource =
         com.example.composedtv.viewmodel.SubtitleSource.EMBEDDED
+
+    /** 上次真正下发过的字幕来源，用于避免重复设置（重复设置会触发 MTK 解码器重配） */
+    private var lastSubtitleSourceSetting: com.example.composedtv.viewmodel.SubtitleSource? = null
 
     /** 「该频道没有内置字幕」只提示一次，避免每次轨道刷新都弹 */
     private var embeddedHintShownFor: String? = null
@@ -333,13 +540,47 @@ class PlayerEngine(private val context: Context) {
             autoSubtitleEnabled = true
         }
         applySubtitleSourceTo(player)
+        refreshOverlayGate()
     }
 
     /** 用户是否手动用 CC 键选过字幕（选过就不再让自动外挂/自动内嵌覆盖） */
     private var subtitleManuallySet = false
 
+    /**
+     * 把字幕来源落到播放器。
+     *
+     * 这里必须先比较「当前已是目标状态」，相同就绝不重复赋值 trackSelectionParameters：
+     * MTK 平台上运行中重设轨道参数会触发轨道重选 → 解码器 flush / 重新 init，
+     * 内核每次要重新映射 vdec_fb（单次 0xa100000 ≈ 161MB）；缓冲池紧绷时连续重配
+     * 会直接把进程顶到 lmkd 击杀线。
+     *
+     * 2026-12-05 23:55 取证：点「在线搜索字幕」→ 触发一次 applyPlaybackSettings →
+     * 1 秒内 nativeHeap 20MB→145MB→795MB→1261MB，graphics 恒为 0、javaHeap 稳定 23MB，
+     * 3 秒后被杀；内核日志同步出现 vdec_fb(161MB) 的反复 free。
+     */
     private fun applySubtitleSourceTo(exo: ExoPlayer?) {
         exo ?: return
+        // 低内存盒硬约束：只要播放器不是 IDLE（已起播/正在跑），就绝不改轨道参数。
+        // 这台机器上任何一次 trackSelectionParameters 赋值都会让 MTK 解码器 flush → 重新 init，
+        // 内核每次重映射 vdec_fb(0xa100000 ≈ 161MB)；缓冲池本就很紧，一次就够击穿 lmkd 水位。
+        // 2026-12-06 00:06 取证：disabled true→false 的单次赋值就让 nativeHeap 20→116→731→1231MB 并被杀。
+        // 该设备的中文字幕一律走应用层叠加渲染，播放中不需要动 player；状态留给下次起播（IDLE 时）落地。
+        if (lowMemBox && exo.playbackState != Player.STATE_IDLE) {
+            Log.d(
+                TAG,
+                "低内存盒播放中跳过轨道参数下发（字幕走叠加层）wantDisabled=" +
+                    (subtitleSource != com.example.composedtv.viewmodel.SubtitleSource.EMBEDDED)
+            )
+            return
+        }
+        val wantDisabled = subtitleSource != com.example.composedtv.viewmodel.SubtitleSource.EMBEDDED
+        val nowDisabled = exo.trackSelectionParameters.disabledTrackTypes
+            .any { it == C.TRACK_TYPE_TEXT }
+        if (wantDisabled == nowDisabled) {
+            // 开关没变：不要碰 track 参数（重设即触发解码器重配），只补一次英文轨选择
+            if (!wantDisabled) trySelectEmbeddedEnglish(exo)
+            return
+        }
         val params = exo.trackSelectionParameters.buildUpon()
         when (subtitleSource) {
             com.example.composedtv.viewmodel.SubtitleSource.LIVE -> {
@@ -354,13 +595,14 @@ class PlayerEngine(private val context: Context) {
             }
         }
         exo.trackSelectionParameters = params.build()
-        if (subtitleSource == com.example.composedtv.viewmodel.SubtitleSource.EMBEDDED) {
-            trySelectEmbeddedEnglish(exo)
-        }
+        Log.d(TAG, "字幕轨开关变更 disabled=$wantDisabled（会触发一次轨道重选）")
+        if (!wantDisabled) trySelectEmbeddedEnglish(exo)
     }
 
     /** 有英文字幕轨就优先选中它；没有就交给默认选择逻辑 */
     private fun trySelectEmbeddedEnglish(exo: ExoPlayer) {
+        // 同 applySubtitleSourceTo：播放中改轨道参数会触发 MTK 解码器重配，低内存盒一律跳过
+        if (lowMemBox && exo.playbackState != Player.STATE_IDLE) return
         for (group in exo.currentTracks.groups) {
             if (group.type != C.TRACK_TYPE_TEXT) continue
             for (i in 0 until group.length) {
@@ -639,6 +881,8 @@ class PlayerEngine(private val context: Context) {
     private var connStatsJob: Job? = null
     /** 真实已下载总字节（由 AnalyticsListener 的 PlaybackStats 写入），用于计算真实速率 */
     @Volatile private var lastTotalBytes = 0L
+    /** 最近一次非零实测下载速率（Kbps）：低内存设备据此识别慢线路，跳过 MKV 尾部 Cues 探测 */
+    @Volatile private var lastRealKbps = 0
     /** 当前尝试开始时间(ms)，用于停滞看门狗宽限期 */
     private var attemptStartedAt = 0L
     /** 连续"实际速率为 0 且仍在加载"的秒数，超阈值判停滞并切下一候选 */
@@ -674,6 +918,30 @@ class PlayerEngine(private val context: Context) {
     /** 右键重载顺序：本次是否优先代理（每次重载 toggle，方便排查"哪条路径能播"） */
     private var manualReloadProxyFirst = false
 
+    // ===== 低内存电视盒（当贝DBU1等 ≤3GB / ro.config.low_ram）防护 =====
+    // 现场结论（2026-12-05 两次死亡取证）：MTK 硬解的内核保留缓冲（vdec_fb 单次 ~161MB +
+    // vdec_es 16MB + xc_main/xc_frc_l 显示通路 ~89MB）不计入应用 PSS；切台时旧 player 已
+    // release 但内核 MMA 回收滞后，新 player 立即再分配即出现"新旧叠加"瞬时 ~550MB 断崖
+    // （采样实测 avail 1450MB→894MB），击穿 lowmemorykiller reserved 水位后连 adj 0 前台一起杀。
+    /** 设备总内存（字节）；读取失败按大内存处理，不影响正常设备 */
+    private val deviceTotalRamBytes: Long by lazy {
+        try {
+            val am = context.getSystemService(android.content.Context.ACTIVITY_SERVICE)
+                as? android.app.ActivityManager
+            android.app.ActivityManager.MemoryInfo().also { am?.getMemoryInfo(it) }.totalMem
+        } catch (t: Throwable) { Long.MAX_VALUE }
+    }
+
+    /** ≤3GB 视为低内存电视盒（与 createCandidatePlayer 的缓冲收紧同口径） */
+    private val lowMemBox: Boolean get() = deviceTotalRamBytes <= 3L * 1024 * 1024 * 1024
+
+    /** 切台冷却时长：给 MTK 解码器内核缓冲留出回收窗口，避免 release 未落账就重新分配 */
+    private val SWITCH_COOLDOWN_MS = 1_500L
+    /** 切台代数令牌：每次 playCurrent 递增，令过期的冷却回调作废，防止快速连续切台叠加起播 */
+    private var switchToken = 0
+    /** 冷却中挂起的起播协程 */
+    private var pendingSwitchJob: Job? = null
+
     /** 由 PlayerScreen 注入的共享视频 Surface（PlayerView 的 videoSurface）。
      *  串行切换尝试时复用同一 Surface，避免 Surface 重建导致老电视"有声音没画面" */
     private var sharedSurface: android.view.Surface? = null
@@ -707,6 +975,12 @@ class PlayerEngine(private val context: Context) {
         autoSubtitleJob?.cancel()
         autoSubtitleJob = null
         if (isLiveStream || !autoSubtitleEnabled) return
+        if (onlineSubtitleMode != OnlineSubtitleMode.AUTO) return
+        // 备播注入已生效（MediaItem 已带字幕轨）：无需任何后续动作
+        if (pendingSubtitleFile != null) {
+            Log.d(TAG, "在线字幕已在 prepare 前注入，跳过播放期处理")
+            return
+        }
 
         val exo = player ?: return
         val contentKey = currentPlayingUrl
@@ -715,6 +989,14 @@ class PlayerEngine(private val context: Context) {
 
         autoSubtitleJob = scope.launch(Dispatchers.IO) {
             try {
+            if (subtitleSearchSuppressed) {
+                Log.d(TAG, "内存告警后本轮播放不再自动搜字幕，跳过")
+                return@launch
+            }
+            // 低内存盒：起播后再等一会儿，错开解码器初始化/缓冲峰值
+            val startupGuard = subtitleStartupGuardMs
+            if (startupGuard > 0) delay(startupGuard)
+            if (_playerRef.value !== exo || currentPlayingUrl != contentKey) return@launch
             // 1) 先看内嵌是否已有中文字幕：有则直接返回，不下载外挂
             val tracks = withContext(Dispatchers.Main) { player?.currentTracks }
             if (tracks != null && hasEmbeddedChinese(tracks)) {
@@ -722,32 +1004,164 @@ class PlayerEngine(private val context: Context) {
                 return@launch
             }
 
-            // 2) 内嵌无中文：优先查本地缓存，其次联网下载（IMDb→OpenSubtitles→Assrt）
-            var local = OnlineSubtitleClient.cachedSubtitle(context, contentKey)
+            // 2) 复用备播期结果：已就绪直接用；确认无结果不再重搜；在途则轮询等待其完成——
+            //    绝不并行第二份全量搜索（22:25 取证：双搜索叠加重开流正是被杀的直接推手）
+            var local: File? = null
             var quotaHint: String? = null
-            if (local == null) {
-                val result = OnlineSubtitleClient.findChineseSubtitle(context, contentKey, rawTitle)
-                quotaHint = OnlineSubtitleClient.consumeHint()
-                if (result == null) {
-                    Log.d(TAG, "自动字幕：未找到在线中文字幕 hint=$quotaHint")
-                    withContext(Dispatchers.Main) {
-                        val fallbackToEnglish = enableEmbeddedEnglish()
-                        if (!fallbackToEnglish) disableSubtitles()
-                        val reason = quotaHint ?: "未找到在线中文字幕"
-                        showHint(if (fallbackToEnglish) "$reason，已切换内置英文字幕" else "$reason，已关闭字幕")
+            var waitedMs = 0
+            while (true) {
+                var done = false
+                withContext(Dispatchers.Main) {
+                    if (prefetchValidForUrl == contentKey && prefetchedSubtitleFile?.isFile == true) {
+                        local = prefetchedSubtitleFile
+                        quotaHint = prefetchedSubtitleQuotaHint
+                        done = true
+                    } else if (prefetchFailedKey == contentKey) {
+                        quotaHint = prefetchedSubtitleQuotaHint
+                        done = true
+                    } else if (prefetchInFlightUrl != contentKey) {
+                        done = true  // 没在途也没结果：落到下方本地缓存/单次补搜
                     }
-                    return@launch
                 }
-                local = result.file
+                if (done || _playerRef.value !== exo || currentPlayingUrl != contentKey) break
+                delay(500)
+                waitedMs += 500
+                if (waitedMs >= 60_000) break
+            }
+            if (local == null && quotaHint == null && prefetchFailedKey != contentKey) {
+                val cached = OnlineSubtitleClient.cachedSubtitle(context, contentKey)
+                if (cached != null) {
+                    local = cached
+                } else if (prefetchInFlightUrl != contentKey) {
+                    val result = if (tryAcquireSubtitleSearch()) {
+                        try {
+                            logSubtitleMem("自动搜索开始", contentKey)
+                            OnlineSubtitleClient.findChineseSubtitle(context, contentKey, rawTitle)
+                        } finally {
+                            logSubtitleMem("自动搜索结束", contentKey)
+                            releaseSubtitleSearch()
+                        }
+                    } else {
+                        null
+                    }
+                    quotaHint = OnlineSubtitleClient.consumeHint()
+                    local = result?.file
+                }
             }
 
-            // 3) 挂载外挂字幕：切回主线程操作 player；期间若已切台/停播则放弃
+            if (local == null) {
+                Log.d(TAG, "自动字幕：未找到在线中文字幕 hint=$quotaHint")
+                withContext(Dispatchers.Main) {
+                    if (_playerRef.value !== exo) return@withContext
+                    val fallbackToEnglish = enableEmbeddedEnglish()
+                    if (!fallbackToEnglish) disableSubtitles()
+                    val reason = quotaHint ?: "未找到在线中文字幕"
+                    showHint(if (fallbackToEnglish) "$reason，已切换内置英文字幕" else "$reason，已关闭字幕")
+                }
+                return@launch
+            }
+
+            // 3) 挂载策略按设备能力分叉：
+            // - 低内存盒（≤3GB）：绝不碰运行中的 player（两次死亡取证都栽在 setMediaItem
+            //   重建 MediaSource → MTK 解码器重配击穿内核 reserved 水位），改应用层叠加渲染；
+            // - 大内存设备：保留旧的播放中挂载（seek 后字幕同步更精确）。
+            val file = local!!
             withContext(Dispatchers.Main) {
                 if (_playerRef.value !== exo || currentPlayingUrl != contentKey || isLiveStream) return@withContext
-                attachExternalSubtitle(exo, local!!, quotaHint)
+                // 字幕来源选了「关闭/实时识别」时绝不挂叠加字幕（否则会出现"设置里关了仍在显示"）
+                if (subtitleSource != com.example.composedtv.viewmodel.SubtitleSource.EMBEDDED) return@withContext
+                if (lowMemBox) {
+                    if (overlaySubtitle.load(file, contentKey)) {
+                        pendingSubtitleFile = file
+                        showHint(if (quotaHint.isNullOrBlank()) "已加载在线中文字幕" else "已加载在线中文字幕（$quotaHint）")
+                    } else {
+                        Log.w(TAG, "叠加字幕加载失败，回退内嵌: ${file.name}")
+                        val fallbackToEnglish = enableEmbeddedEnglish()
+                        if (!fallbackToEnglish) disableSubtitles()
+                    }
+                } else {
+                    attachExternalSubtitle(exo, file, quotaHint)
+                }
             }
             } catch (t: Throwable) {
                 Log.w(TAG, "自动字幕流程异常: ${t.message}", t)
+            }
+        }
+    }
+
+    /** 设置切回「自动」时给当前内容补一轮字幕链路（仅点播、尚未拿到字幕时） */
+    private fun scheduleOnlineSubtitleForCurrentContent() {
+        if (isLiveStream || onlineSubtitleMode != OnlineSubtitleMode.AUTO) return
+        if (pendingSubtitleFile != null || attachedSubtitleFile != null) return
+        val item = playlist.getOrNull(currentIndex) ?: return
+        prefetchOnlineSubtitle(item)
+        if (player != null) autoLoadOnlineSubtitle()
+    }
+
+    /** CC 菜单里的「在线中文字幕」手动触发：走与自动相同的备播/叠加安全链路 */
+    fun requestManualOnlineSubtitle() {
+        val item = playlist.getOrNull(currentIndex) ?: return
+        if (isLiveStream) {
+            showHint("直播频道不支持在线字幕")
+            return
+        }
+        // 设置里已把在线字幕关掉时不该再响应手动搜索（否则等于绕过开关）
+        if (onlineSubtitleMode == OnlineSubtitleMode.OFF) {
+            showHint("在线字幕已在设置里关闭，请先在 MENU 里启用")
+            return
+        }
+        if (pendingSubtitleFile != null || attachedSubtitleFile != null) {
+            showHint("在线字幕已在用")
+            return
+        }
+        showHint("正在搜索在线中文字幕…")
+        autoSubtitleEnabled = true
+        subtitleManuallySet = true
+        val mySwitch = switchToken
+        val contentKey = item.url
+        val rawTitle = item.name
+        scope.launch(Dispatchers.IO) {
+            try {
+                val cached = OnlineSubtitleClient.cachedSubtitle(context, contentKey)
+                val result = cached ?: if (tryAcquireSubtitleSearch()) {
+                    try {
+                        logSubtitleMem("手动搜索开始", contentKey)
+                        OnlineSubtitleClient.findChineseSubtitle(context, contentKey, rawTitle)?.file
+                    } finally {
+                        logSubtitleMem("手动搜索结束", contentKey)
+                        releaseSubtitleSearch()
+                    }
+                } else {
+                    withContext(Dispatchers.Main) { showHint("正在搜索中，请稍候…") }
+                    null
+                }
+                val hint = OnlineSubtitleClient.consumeHint()
+                val file = result
+                withContext(Dispatchers.Main) {
+                    val exo = _playerRef.value
+                    if (exo == null || mySwitch != switchToken || currentPlayingUrl != contentKey) return@withContext
+                    if (file == null) {
+                        showHint(hint ?: "未找到在线中文字幕")
+                        return@withContext
+                    }
+                    if (subtitleSource != com.example.composedtv.viewmodel.SubtitleSource.EMBEDDED) {
+                        showHint("字幕来源为「关闭」，已忽略在线字幕")
+                        return@withContext
+                    }
+                    if (lowMemBox) {
+                        if (overlaySubtitle.load(file, contentKey)) {
+                            pendingSubtitleFile = file
+                            showHint("已加载在线中文字幕")
+                        } else {
+                            showHint("字幕文件解析失败")
+                        }
+                    } else {
+                        attachExternalSubtitle(exo, file, hint)
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "手动在线字幕异常: ${t.message}")
+                withContext(Dispatchers.Main) { showHint("在线字幕查询失败") }
             }
         }
     }
@@ -957,6 +1371,11 @@ class PlayerEngine(private val context: Context) {
         autoSubtitleJob = null
         attachedSubtitleFile = null
         autoSubtitleEnabled = true
+        pendingSubtitleFile = null
+        // 新一轮播放：解除上一次内存告警的抑制，允许重新尝试字幕链路
+        subtitleSearchSuppressed = false
+        // 叠加层立即清空，等本轮结果（prepare 注入成功则全程不启用叠加）
+        overlaySubtitle.clear()
         // 切台/重载前先保存上一个点播源进度：仅靠 5s 周期最多会丢 5 秒；
         // 此处 currentPlayingUrl 尚未被新频道覆盖，保存的正是旧内容。
         saveVodProgressNow()
@@ -989,6 +1408,8 @@ class PlayerEngine(private val context: Context) {
         if (!isLiveStream && preferredTextLanguages == null) {
             setPreferredTextLanguages(listOf("zh", "en"))
         }
+        // 备播期并行预取在线字幕：与冷却/握手同时进行，赶在 prepare 前拿到 SRT
+        prefetchOnlineSubtitle(item)
         // 信息条：仅在「频道真正变化」时弹出。
         // 原地重载（watchdog / 播放期兜底）会反复调用 playCurrent，若每次都
         // showInfo=true + scheduleInfoHide()，频道名与底部提示就会周期性闪烁
@@ -1011,8 +1432,40 @@ class PlayerEngine(private val context: Context) {
             // 重载同一频道：只更新加载态，不动信息条显隐
             updateState(isLoading = true, error = null)
         }
-        playUrl(item.url, item.country, forceDirect = item.forceDirect,
-            ignoreLastMode = ignoreLastMode, proxyFirst = proxyFirst)
+        // 手动重载同一内容：若字幕尚未落地，重新预取一轮（缓存命中则瞬时）
+        if (!isLiveStream && onlineSubtitleMode == OnlineSubtitleMode.AUTO && pendingSubtitleFile == null) {
+            playlist.getOrNull(currentIndex)?.let { prefetchOnlineSubtitle(it) }
+        }
+        playUrlWithCooldown(item, ignoreLastMode, proxyFirst)
+    }
+
+    /**
+     * 起播入口（带低内存盒切台冷却）：
+     * 两次现场取证（21:18 / 21:38 均为内核 lowmemorykiller 杀 adj 0 前台）确认，
+     * MTK 视频解码器 release 后内核 MMA 缓冲（vdec_fb ~161MB）回收滞后，切台时立即重建
+     * 解码器会形成新旧叠加的瞬时内存断崖（实测 avail 1450MB→894MB），击穿 reserved 水位。
+     * 因此 ≤3GB 设备上，旧 player 已释放（playCurrent 前段完成）后冷却一个窗口再创建新播放器。
+     * switchToken 保证冷却期内再次切台时旧回调作废，只播最新一次选择。
+     */
+    private fun playUrlWithCooldown(item: PlaylistItem, ignoreLastMode: Boolean, proxyFirst: Boolean) {
+        val mySwitch = ++switchToken
+        if (!lowMemBox) {
+            playUrl(item.url, item.country, forceDirect = item.forceDirect,
+                ignoreLastMode = ignoreLastMode, proxyFirst = proxyFirst)
+            return
+        }
+        pendingSwitchJob?.cancel()
+        Log.d(TAG, "低内存盒切台冷却 ${SWITCH_COOLDOWN_MS}ms 后起播: ${item.url}")
+        pendingSwitchJob = scope.launch {
+            delay(SWITCH_COOLDOWN_MS)
+            if (mySwitch != switchToken) {
+                Log.d(TAG, "切台冷却回调作废（已有更新选择）: $mySwitch/$switchToken")
+                return@launch
+            }
+            pendingSwitchJob = null
+            playUrl(item.url, item.country, forceDirect = item.forceDirect,
+                ignoreLastMode = ignoreLastMode, proxyFirst = proxyFirst)
+        }
     }
 
     fun playNext() {
@@ -1423,15 +1876,21 @@ class PlayerEngine(private val context: Context) {
 
         // 缓冲策略（兼顾出画速度 / 抗抖动 / 内存）：
         // - initialBuffer 500ms：起播快（仅攒 0.5s 数据即出画）
-        // - minBuffer 30s（老设备 15s）：起播后维持的最小缓冲，调大以吸收网络抖动、少转圈
-        // - maxBuffer 40s（老设备 30s）：网络好时多缓冲应对后续波动；峰值内存 ≈ bitrate × maxBuffer，
-        //   非老设备由 60s 降到 40s、老设备保持 30s，避免高码率 HLS 在小内存电视上撑爆内存 OOM
+        // - minBuffer：起播后维持的最小缓冲，兼顾吸收抖动与内存占用
+        // - maxBuffer：峰值内存 ≈ bitrate × maxBuffer，2.5GB 内存的电视盒上必须收紧，
+        //   否则高码率 1080p 点播时播放器缓冲会与系统服务争抢内存，触发系统内存清理杀前台进程。
+        //   非老设备 40s→15s、老设备 30s→12s；配合 500ms 初缓冲仍可快速起播。
         // - rebuffer 后缓冲 5s：卡顿恢复后需更多缓冲，减少二次卡顿
+        // 2.5GB 级电视盒切台时新旧解码器会短暂并存，系统剩余内存不足就会清理前台进程。
+        // 对 <=3GB 设备进一步收紧缓冲：max 8s，把高码率点播的瞬时峰值再压低一截。
+        val am = context.getSystemService(android.content.Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+        val memInfo = android.app.ActivityManager.MemoryInfo().also { am?.getMemoryInfo(it) }
+        val lowRam = memInfo.totalMem <= 3L * 1024 * 1024 * 1024
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                if (legacy) 15_000 else 30_000,   // minBuffer 调大：起播后吸收抖动，少转圈
-                if (legacy) 30_000 else 40_000,
-                500, 5_000                         // 初缓冲仍 500ms（起播快）；rebuffer 后缓冲 2.5s→5s，减少二次卡顿
+                if (lowRam) 5_000 else if (legacy) 8_000 else 10_000,
+                if (lowRam) 8_000 else if (legacy) 12_000 else 15_000,
+                500, 5_000                         // 初缓冲仍 500ms（起播快）；rebuffer 后缓冲 5s
             )
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
@@ -1452,8 +1911,16 @@ class PlayerEngine(private val context: Context) {
         // SeekMap。这类源把 Cues 位置只写在文件尾 SeekHead，ExoPlayer 取不到就恒为
         // seekable=false，断点续播的 startPositionMs / seekTo 都会被 clamp 回 0。
         // 直播、HLS、代理地址与其它容器一律走原始数据源；探测失败时补丁数据源自动透传。
+        // stream-proxy 这类代理不转发 Range（任意偏移都返回 200 全量）：补丁读文件尾需要
+        // 从头下载并丢弃到目标偏移，必然探测超时并反复重开。对这类 URL 直接回退到
+        // DefaultDataSource 顺序读（ffplay 模式），避免补丁把起播拖死。
         val isDirectMkv = !useProxy && !isHls &&
-            finalUrl.substringBefore('?').endsWith(".mkv", ignoreCase = true)
+            finalUrl.substringBefore('?').endsWith(".mkv", ignoreCase = true) &&
+            !finalUrl.contains("/stream-proxy/", ignoreCase = true) &&
+            // 低内存盒 + 实测慢线路（<1.5Mbps）：尾部 Cues 探测要两次重开数据源
+            // （取证里 2.88GB MKV 实测仅 120~150KB/s，探测本身就把内存/带宽拖爆），
+            // 此时按顺序读直连处理，续播 seek 由现有兜底协程负责。
+            !(lowMemBox && lastRealKbps in 1 until 1_500)
         val dataSourceFactory: DataSource.Factory = if (isDirectMkv) {
             // 让补丁层加载「已停用补丁的源站」记录（跨重启保留，避免每次冷启动都先停 8s 再自愈）
             MkvCuesPatchDataSource.attach(context)
@@ -1564,6 +2031,20 @@ class PlayerEngine(private val context: Context) {
                     .setMaxOffsetMs(60_000L)
                     .build()
             )
+        }
+        // 备播期字幕注入：预取已赶上 → 随首次 prepare 一次性带上外挂中文字幕。
+        // 这是唯一安全的"注入 player"时机：解码器本来就在此刻配置，text renderer
+        // 同时就位，不存在运行中重建 MediaSource 的 flush/重配开销。
+        if (!isHls && !useProxy && prefetchValidForUrl == url && prefetchedSubtitleFile?.let { it.isFile } == true) {
+            val subConfig = SubtitleConfiguration.Builder(android.net.Uri.fromFile(prefetchedSubtitleFile))
+                .setMimeType(MimeTypes.APPLICATION_SUBRIP)
+                .setLanguage("zh")
+                .setLabel(ONLINE_SUB_LABEL)
+                .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                .build()
+            builder.setSubtitleConfigurations(listOf(subConfig))
+            pendingSubtitleFile = prefetchedSubtitleFile
+            Log.d(TAG, "备播字幕随 prepare 注入: ${prefetchedSubtitleFile?.name}")
         }
         // 续播：prepare 前把起始位置注入 MediaItem。MKV/MP4 等容器在 STATE_READY 瞬间
         // SeekMap(Cues) 可能尚未解析完，此时 seekTo 会被 clamp 回 0（表现为"续播不生效"）；
@@ -1833,6 +2314,32 @@ class PlayerEngine(private val context: Context) {
      * 并内置停滞看门狗——加载中且真实速率持续为 0（排除前 10s 连接建立宽限期）超过阈值时，
      * 仅对直播切到下一个候选；点播「暂无数据」可能只是慢 / 握手 / 解析容器，不算失败，只记日志。
      */
+    /** 复用的 PSS 探针，避免每秒新建对象 */
+    private val memInfoProbe = android.os.Debug.MemoryInfo()
+
+    /**
+     * 每秒内存曲线：把 totalPss 拆开，用于定位「原生内存暴涨」到底来自 libc malloc、
+     * Bitmap 还是图形 buffer。
+     *
+     * 2026-12-05 外部取证：同一进程 RSS 在 0.2 秒内从 305MB 跳到 1.15GB 即被 lmkd 击杀，
+     * 0.2 秒窗口太短、shell 又读不到 /proc/<pid>/smaps（无 root），
+     * 只能在进程内按秒记录分项归属。
+     */
+    private fun logMemCurve() {
+        android.os.Debug.getMemoryInfo(memInfoProbe)
+        val m = memInfoProbe
+        fun stat(k: String) = (m.getMemoryStat(k)?.toLongOrNull() ?: 0L) / 1024
+        Log.d(
+            TAG,
+            "内存曲线 pss=${m.totalPss / 1024}MB nativeHeap=${stat("summary.native-heap")}MB " +
+                "graphics=${stat("summary.graphics")}MB javaHeap=${stat("summary.java-heap")}MB " +
+                "code=${stat("summary.code")}MB stack=${stat("summary.stack")}MB " +
+                "system=${stat("summary.system")}MB " +
+                "malloc=${android.os.Debug.getNativeHeapAllocatedSize() / 1024 / 1024}MB " +
+                "pos=${player?.currentPosition ?: -1} size=${player?.videoSize}"
+        )
+    }
+
     private fun startConnStatsSampler() {
         connStatsJob?.cancel()
         lastTotalBytes = 0L
@@ -1853,7 +2360,10 @@ class PlayerEngine(private val context: Context) {
                 // 真实速率(Kbps) = 1s 窗口内字节增量 × 8 / 1000
                 val kbps = ((total - prevBytes) * 8 / 1000).toInt()
                 prevBytes = total
+                // 记录最近非零实测速率，供低内存盒判定慢线路（跳过 MKV 尾部 Cues 探测）
+                if (kbps > 0) lastRealKbps = kbps
                 DebugDiagnostics.setConnInfo(kbps, total / 1_000_000f, _state.value.currentLoadUrl)
+                runCatching { logMemCurve() }
                 updateState(
                     loadSpeedRealKbps = kbps,
                     totalBytesLoadedMB = total / 1_000_000f,
@@ -2019,7 +2529,8 @@ class PlayerEngine(private val context: Context) {
             // 显式触发一次直播/点播二次校正：候选在 READY 后才 onRaceWin，新监听器不会重放
             // STATE_READY，故 HLS 点播型必须在此主动校正，否则断点续播/保存会被漏掉。
             refineLiveFromPlayer(winExo, currentPlayingUrl)
-            // 点播：内嵌无中/英字幕时自动走 IMDb→Assrt 下载并挂外挂字幕
+            // 点播：在线字幕兜底。备播注入成功则无需处理；未赶上时按设备能力选择
+            // 应用层叠加（所有设备安全）或播放中挂载（仅大内存设备保留旧行为）。
             if (!isLiveStream) {
                 autoLoadOnlineSubtitle()
             }
@@ -2556,12 +3067,36 @@ class PlayerEngine(private val context: Context) {
         }
     }
 
+    /**
+     * 系统内存告警：优先牺牲字幕链路，守住解码器/缓冲所需内存。
+     * 由 PlayerScreen 注册的 ComponentCallbacks2 转发进来。
+     */
+    fun onTrimMemory(level: Int) {
+        if (level < android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) return
+        subtitleSearchSuppressed = true
+        subtitlePrefetchJob?.cancel()
+        subtitlePrefetchJob = null
+        autoSubtitleJob?.cancel()
+        autoSubtitleJob = null
+        prefetchInFlightUrl = null
+        prefetchedSubtitleFile = null
+        prefetchValidForUrl = null
+        Log.w(TAG, "onTrimMemory($level)：已放弃字幕搜索与预取，释放字幕内存")
+    }
+
     /** 停播：停止当前播放并释放解码器/渲染资源，保留播放列表，停留在当前界面（不退出 APP）。 */
     fun stopPlayback() {
         // 同 release()：resetRace() 会清空 player，保存必须在此之前
         saveVodProgressNow()
         autoSubtitleJob?.cancel()
         autoSubtitleJob = null
+        // 停播时作废切台冷却，避免停播后延迟回调又把播放拉起来
+        switchToken++
+        pendingSwitchJob?.cancel()
+        pendingSwitchJob = null
+        subtitlePrefetchJob?.cancel()
+        subtitlePrefetchJob = null
+        overlaySubtitle.clear()
         bufferSamplerJob?.cancel()
         bufferSamplerJob = null
         stopAttemptTimeout()
@@ -2587,6 +3122,12 @@ class PlayerEngine(private val context: Context) {
         saveVodProgressNow()
         autoSubtitleJob?.cancel()
         autoSubtitleJob = null
+        switchToken++
+        pendingSwitchJob?.cancel()
+        pendingSwitchJob = null
+        subtitlePrefetchJob?.cancel()
+        subtitlePrefetchJob = null
+        overlaySubtitle.clear()
         stopAttemptTimeout()
         resetRace()
         stopAvSyncWatcher()

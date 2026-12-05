@@ -127,9 +127,8 @@ fun SidePanel(
     val categoryListState = rememberLazyListState()
     val channelListState = rememberLazyListState()
 
-    // 节目栏宽度自适应「当前列表最宽项」：用 Paint 测量源/分类/频道三列表中最长名字的像素宽度
-    // （与 Compose 文本渲染同用系统默认字体，结果一致），加上内/外边距与图标占位后作为面板宽度，
-    // 并夹在 [220dp, 480dp] 之间，避免切层时宽度跳动。
+    // 节目栏宽度自适应「抽样最宽项」：1600+ 频道全量 measureText 会在主线程造成明显卡顿与峰值分配，
+    // 这里只抽样前 80 个频道名（源/分类全量保留），结果已足够稳定，并夹在 [220dp, 480dp]。
     val density = LocalDensity.current
     val panelWidth = remember(data.sources, data.categories, data.channels) {
         // 列表项文字字号 → px（sp 需额外乘 fontScale），与 PanelItem 字号保持一致
@@ -137,7 +136,7 @@ fun SidePanel(
         val paint = android.graphics.Paint().apply { textSize = textSizePx }
         val names = data.sources.map { it.name } +
             data.categories.map { it.name } +
-            data.channels.map { it.name }
+            data.channels.take(80).map { it.name }
         val maxPx = names.maxOfOrNull { name ->
             if (name.isBlank()) 0f else paint.measureText(name)
         } ?: 0f

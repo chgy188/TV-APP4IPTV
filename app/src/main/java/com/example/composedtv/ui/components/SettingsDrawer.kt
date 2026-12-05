@@ -58,6 +58,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.composedtv.asr.AsrEngineMode
+import com.example.composedtv.viewmodel.OnlineSubtitleSettingMode
 import com.example.composedtv.viewmodel.PlaybackSettings
 import com.example.composedtv.viewmodel.PlaybackSettingOptions
 import com.example.composedtv.viewmodel.RendererMode
@@ -98,6 +99,8 @@ fun SettingsDrawer(
     onStartChannelModeChange: (StartChannelMode) -> Unit = {},
     // ===== 字幕来源（内置英文字幕 / 实时识别 / 关闭，三选一互斥） =====
     onSubtitleSourceChange: (SubtitleSource) -> Unit = {},
+    // ===== 在线中文字幕（自动备播注入 / 手动 CC 触发 / 关闭） =====
+    onOnlineSubtitleModeChange: (OnlineSubtitleSettingMode) -> Unit = {},
     onAsrEngineChange: (AsrEngineMode) -> Unit = {},
     onAsrModelDownload: () -> Unit = {},
     onAsrModelDelete: () -> Unit = {},
@@ -117,7 +120,7 @@ fun SettingsDrawer(
     val groups = remember(
         settings.directTimeoutMs, settings.proxyTimeoutMs,
         settings.rendererMode, settings.startChannelMode, settings.smoothPriority,
-        settings.autoAvSync, settings.subtitleSource, settings.asrEngineMode,
+        settings.autoAvSync, settings.subtitleSource, settings.onlineSubtitleMode, settings.asrEngineMode,
         isGuest, diagEnabled,
         asrStatusText, asrModelReady, asrDownloading, asrDownloadPercent, asrModelApproxMb
     ) {
@@ -178,6 +181,16 @@ fun SettingsDrawer(
                 },
                 selectedIndex = PlaybackSettingOptions.subtitleSourceOptions
                     .indexOfFirst { it.first == settings.subtitleSource }.coerceAtLeast(0)
+            ),
+            SettingGroupDef(
+                title = "在线中文字幕",
+                note = "点播自动加载中文字幕；低内存盒子走安全链路（备播注入/界面叠加，不重建解码器）",
+                options = PlaybackSettingOptions.onlineSubtitleOptions.map { (mode, label) ->
+                    label to { onOnlineSubtitleModeChange(mode) }
+                },
+                selectedIndex = PlaybackSettingOptions.onlineSubtitleOptions
+                    .indexOfFirst { it.first == OnlineSubtitleSettingMode.fromValue(settings.onlineSubtitleMode) }
+                    .coerceAtLeast(0)
             ),
             // 只有选「实时识别字幕」时才需要模型和引擎，避免菜单里堆无关项
             if (settings.subtitleSource == SubtitleSource.LIVE) SettingGroupDef(

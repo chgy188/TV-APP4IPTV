@@ -12,8 +12,9 @@ import android.view.SurfaceView
 import android.view.TextureView
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentCallbacks2
+import android.content.res.Configuration
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -30,7 +31,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.ui.draw.alpha
+import androidx.compose.foundation.border
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -60,7 +62,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -83,7 +84,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -101,6 +101,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -122,7 +123,6 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.core.tween
-import coil.compose.AsyncImage
 import com.example.composedtv.viewmodel.ChannelEntry
 import com.example.composedtv.viewmodel.PlayerViewModel
 import com.example.composedtv.viewmodel.SubtitleSource
@@ -253,6 +253,22 @@ fun PlayerScreen(
         Log.d("PlayerScreen", "applyPlaybackSettings: ${uiState.playbackSettings}")
         engine.applyPlaybackSettings(uiState.playbackSettings)
     }
+
+    // 系统内存告警 → 优先放弃字幕链路，保住解码/缓冲内存（低内存盒 2.6GB 实测会被 lmkd 直杀）
+    DisposableEffect(Unit) {
+        val app = context.applicationContext
+        val cb = object : ComponentCallbacks2 {
+            override fun onConfigurationChanged(newConfig: Configuration) {}
+            override fun onLowMemory() {
+                engine.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+            }
+            override fun onTrimMemory(level: Int) {
+                engine.onTrimMemory(level)
+            }
+        }
+        app.registerComponentCallbacks(cb)
+        onDispose { app.unregisterComponentCallbacks(cb) }
+    }
     val currentPlayer by engine.playerFlow.collectAsState()
     // 实时英文字幕状态（下载进度 / 出字 / 错误提示）
     val liveSubtitleUi by engine.liveSubtitleState.collectAsState()
@@ -264,6 +280,19 @@ fun PlayerScreen(
         while (true) {
             subtitleClockMs = engine.getCurrentPosition()
             kotlinx.coroutines.delay(100)
+        }
+    }
+    // 应用层在线字幕（备播注入未赶上时的安全通道）：200ms tick 喂位置，控制器内部外推对齐
+    val onlineSubtitleText by engine.onlineSubtitleText.collectAsState()
+    val overlaySubtitleAllowed by engine.overlaySubtitleAllowed.collectAsState()
+    LaunchedEffect(Unit) {
+        while (true) {
+            val p = currentPlayer
+            engine.overlaySubtitle.tick(
+                positionMs = p?.currentPosition ?: 0L,
+                isPlaying = p?.isPlaying == true
+            )
+            kotlinx.coroutines.delay(200)
         }
     }
     var engineInitialized by remember { mutableStateOf(false) }
@@ -309,19 +338,28 @@ fun PlayerScreen(
         subtitleSelectedIndex = if (selIdx >= 0) selIdx + 1 else 0
         subtitleChooserVisible = true
     }
+    // CC 菜单追加项「搜索在线中文字幕」的 UI 索引（选项列表之后）
+    val onlineSubUiIndex = subtitleOptions.size + 1
     val confirmSubtitleSelection: () -> Unit = {
-        // UI 索引 0=关闭, >=1 对应 options[idx-1]
-        val opt = if (subtitleSelectedIndex <= 0) null
-                  else subtitleOptions.getOrNull(subtitleSelectedIndex - 1)
-        engine.selectSubtitle(opt)
-        // 手动选字幕等同于把「字幕来源」切到对应模式，避免和实时识别字幕叠在一起
-        vm.updateSubtitleSource(if (opt == null) SubtitleSource.OFF else SubtitleSource.EMBEDDED)
-        subtitleChooserVisible = false
-        Toast.makeText(context, "字幕：${opt?.label ?: "关闭"}", Toast.LENGTH_SHORT).show()
+        // UI 索引 0=关闭, 1..N=内嵌轨, N+1=在线中文字幕
+        if (subtitleSelectedIndex == onlineSubUiIndex) {
+            engine.requestManualOnlineSubtitle()
+            vm.updateSubtitleSource(SubtitleSource.EMBEDDED)
+            subtitleChooserVisible = false
+        } else {
+            // UI 索引 0=关闭, >=1 对应 options[idx-1]
+            val opt = if (subtitleSelectedIndex <= 0) null
+                      else subtitleOptions.getOrNull(subtitleSelectedIndex - 1)
+            engine.selectSubtitle(opt)
+            // 手动选字幕等同于把「字幕来源」切到对应模式，避免和实时识别字幕叠在一起
+            vm.updateSubtitleSource(if (opt == null) SubtitleSource.OFF else SubtitleSource.EMBEDDED)
+            subtitleChooserVisible = false
+            Toast.makeText(context, "字幕：${opt?.label ?: "关闭"}", Toast.LENGTH_SHORT).show()
+        }
     }
     fun handleSubtitleChooserKey(event: androidx.compose.ui.input.key.KeyEvent): Boolean {
         if (event.type != KeyEventType.KeyDown) return false
-        val uiCount = subtitleOptions.size + 1 // +1 for "关闭字幕"
+        val uiCount = subtitleOptions.size + 2 // +1 "关闭字幕" +1 "搜索在线中文字幕"
         when (event.key) {
             Key.DirectionUp -> {
                 subtitleSelectedIndex = (subtitleSelectedIndex - 1).coerceAtLeast(0)
@@ -1004,18 +1042,10 @@ fun PlayerScreen(
                 vm.loadChannelsForCategory(state.sidePanel.selectedSourceIndex, index)
             },
             onChannelSelected = { channel ->
-                // 选择频道：构建播放列表并播放
-                val playlist = vm.selectChannel(channel)
+                // 选择频道：只取当前频道附近的窗口，避免把整个分类复制成播放列表
+                val (playlist, startIndex) = vm.selectChannel(channel)
                 if (playlist.isNotEmpty()) {
-                    val list = if (uiState.sidePanel.isSearchMode) {
-                        uiState.sidePanel.searchResults
-                    } else {
-                        uiState.sidePanel.channels
-                    }
-                    val idx = list.indexOfFirst {
-                        it.id == channel.id && it.url == channel.url
-                    }.coerceAtLeast(0)
-                    engine.setPlaylist(playlist, idx)
+                    engine.setPlaylist(playlist, startIndex)
                 }
                 vm.hideSidePanel()
             },
@@ -1029,6 +1059,7 @@ fun PlayerScreen(
             SubtitleChooser(
                 options = subtitleOptions,
                 selectedIndex = subtitleSelectedIndex,
+                showOnlineSearch = isVod,
                 onSelect = { idx ->
                     subtitleSelectedIndex = idx
                     confirmSubtitleSelection()
@@ -1082,6 +1113,29 @@ fun PlayerScreen(
                 .padding(bottom = if (isVod && vodControlsVisible) 118.dp else 42.dp)
         )
 
+        // 应用层在线中文字幕（低内存盒安全链路：不碰解码器，纯 UI 渲染）
+        if (onlineSubtitleText.isNotBlank() && overlaySubtitleAllowed && !liveSubtitleUi.enabled) {
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth(0.94f)
+                    .padding(bottom = if (isVod && vodControlsVisible) 118.dp else 42.dp),
+                color = Color.Black.copy(alpha = 0.86f),
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Text(
+                    text = onlineSubtitleText,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 10.dp),
+                    color = Color.White,
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
+
         // 右侧配置抽屉（MENU 键唤出）：调整播放参数
         SettingsDrawer(
             visible = uiState.settingsVisible,
@@ -1094,6 +1148,7 @@ fun PlayerScreen(
             isGuest = isGuest,
             onStartChannelModeChange = { vm.updateStartChannelMode(it) },
             onSubtitleSourceChange = { vm.updateSubtitleSource(it) },
+            onOnlineSubtitleModeChange = { vm.updateOnlineSubtitleMode(it) },
             onAsrEngineChange = { vm.updateAsrEngineMode(it) },
             onAsrModelDownload = { engine.downloadAsrModelNow() },
             onAsrModelDelete = { engine.deleteAsrModels() },
@@ -1575,15 +1630,8 @@ private fun MovieInfoOverlay(
                 onClick = onDismiss
             )
     ) {
-        // 海报做背景：放大裁剪 + 暗化渐变，保证文字可读
-        if (info?.posterUrl != null) {
-            AsyncImage(
-                model = info.posterUrl,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize().alpha(0.38f)
-            )
-        }
+        // 低内存电视盒：海报图片解码会占用大量 native 内存并常驻，
+        // 此处不再加载海报，仅保留影片文字信息。
         Box(
             modifier = Modifier.fillMaxSize().background(
                 Brush.horizontalGradient(
@@ -1598,21 +1646,6 @@ private fun MovieInfoOverlay(
                 .padding(horizontal = 64.dp, vertical = 48.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            val poster = info?.posterUrl
-            if (poster != null) {
-                AsyncImage(
-                    model = poster,
-                    contentDescription = info.title,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .width(230.dp)
-                        .height(330.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .border(1.dp, Color(0x66FFFFFF), RoundedCornerShape(12.dp))
-                )
-                Spacer(modifier = Modifier.width(32.dp))
-            }
-
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "影片信息 · IMDb + Wikipedia",
@@ -1736,10 +1769,15 @@ private fun InfoChip(text: String) {
 private fun SubtitleChooser(
     options: List<PlayerEngine.SubtitleOption>,
     selectedIndex: Int,
+    showOnlineSearch: Boolean = false,
     onSelect: (Int) -> Unit,
     onDismiss: () -> Unit
 ) {
-    val uiItems = listOf<String?>(null) + options.map { it.label }
+    val uiItems = buildList {
+        add(null as String?) // 0 = 关闭字幕
+        options.forEach { add(it.label) }
+        if (showOnlineSearch) add("搜索在线中文字幕…")
+    }
     val listState = rememberLazyListState(
         initialFirstVisibleItemIndex = selectedIndex.coerceIn(0, uiItems.lastIndex.coerceAtLeast(0))
     )
@@ -1787,7 +1825,11 @@ private fun SubtitleChooser(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = label ?: "关闭字幕",
+                                text = when {
+                                    label != null -> label
+                                    idx == 0 -> "关闭字幕"
+                                    else -> "搜索在线中文字幕…"
+                                },
                                 color = if (isSel) Color.Yellow else Color(0xCCFFFFFF),
                                 fontSize = 16.sp,
                                 fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal

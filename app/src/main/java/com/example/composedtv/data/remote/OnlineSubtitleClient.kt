@@ -41,6 +41,18 @@ object OnlineSubtitleClient {
     private const val OPENSUBTITLES_PASSWORD = "Robin@0312"
     private const val OS_USER_AGENT = "TVAppSubtitle v1.0"
 
+    // ===== 内存硬上限 =====
+    // 低内存盒取证：点播起播瞬间，字幕链路一旦把大响应整体读进内存（body.bytes()），
+    // 进程 RSS 会被 lmkd 直杀（adj 0，to free ~1.9GB）。所有下载都必须带上限。
+    /** 文本类接口（搜索 JSON / detail / wikipedia）单次最多读这么多字节 */
+    private const val MAX_TEXT_BYTES = 2 * 1024 * 1024
+    /** 单个字幕文件（可能是 zip）下载上限 */
+    private const val MAX_SUBTITLE_BYTES = 8 * 1024 * 1024
+    /** zip 内单条目解压上限（防解压炸弹） */
+    private const val MAX_ZIP_ENTRY_BYTES = 4 * 1024 * 1024
+    /** zip 解压总上限（多条目累加） */
+    private const val MAX_ZIP_TOTAL_BYTES = 16 * 1024 * 1024
+
     /** Wikipedia 公开 REST：无 key 补充国家、类型、导演、一句话简介和海报 */
     private const val WIKI_SEARCH = "https://api.wikimedia.org/core/v1/wikipedia/en/search/page"
     private const val WIKI_SUMMARY = "https://en.wikipedia.org/api/rest_v1/page/summary"
@@ -174,6 +186,14 @@ object OnlineSubtitleClient {
         MessageDigest.getInstance("MD5").digest(s.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
 
+    /** 内存埋点：native 分配 + Java 堆，用于定位字幕链路的内存暴涨点 */
+    private fun mpoint(tag: String) {
+        val native = android.os.Debug.getNativeHeapAllocatedSize() / 1048576
+        val rt = Runtime.getRuntime()
+        val java = (rt.totalMemory() - rt.freeMemory()) / 1048576
+        Log.d(TAG, "MEM[$tag] native=${native}MB java=${java}MB")
+    }
+
     private fun subtitleDir(context: Context): File =
         File(context.filesDir, "online_subtitles").apply { if (!exists()) mkdirs() }
 
@@ -195,7 +215,13 @@ object OnlineSubtitleClient {
                     Log.w(TAG, "GET 失败 ${resp.code}: $url")
                     return null
                 }
-                val bytes = resp.body?.bytes() ?: return null
+                val body = resp.body ?: return null
+                val declared = body.contentLength()
+                if (declared > MAX_TEXT_BYTES) {
+                    Log.w(TAG, "响应过大(${declared}B > ${MAX_TEXT_BYTES}B)，放弃: $url")
+                    return null
+                }
+                val bytes = readBounded(body, MAX_TEXT_BYTES) ?: return null
                 String(bytes, charset)
             }
         } catch (t: Throwable) {
@@ -248,10 +274,44 @@ object OnlineSubtitleClient {
                     Log.w(TAG, "字幕下载失败 ${resp.code}: $url")
                     return null
                 }
-                resp.body?.bytes()
+                val body = resp.body ?: return null
+                val declared = body.contentLength()
+                if (declared > MAX_SUBTITLE_BYTES) {
+                    Log.w(TAG, "字幕文件过大(${declared}B > ${MAX_SUBTITLE_BYTES}B)，放弃: $url")
+                    return null
+                }
+                readBounded(body, MAX_SUBTITLE_BYTES)
             }
         } catch (t: Throwable) {
             Log.w(TAG, "字幕下载异常: ${t.message}")
+            null
+        }
+    }
+
+    /**
+     * 带上限的响应读取：超过 [max] 字节立刻放弃并返回 null。
+     * 用流式读替代 body.bytes()，避免未知长度响应把整块内容读进内存。
+     */
+    private fun readBounded(body: okhttp3.ResponseBody, max: Int): ByteArray? {
+        return try {
+            body.source().use { src ->
+                val out = java.io.ByteArrayOutputStream(minOf(max, 64 * 1024))
+                val buf = ByteArray(16 * 1024)
+                var total = 0
+                while (true) {
+                    val n = src.read(buf)
+                    if (n == -1) break
+                    total += n
+                    if (total > max) {
+                        Log.w(TAG, "响应超过上限 ${max}B，放弃读取")
+                        return null
+                    }
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray()
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "响应读取异常: ${t.message}")
             null
         }
     }
@@ -262,11 +322,33 @@ object OnlineSubtitleClient {
             if (line.contains("-->")) line.replace('.', ',') else line
         }.joinToString("\n")
 
-    /** 是否有足量有效 cue 且含中文：排除空文件/机器占位/错误影片的字幕 */
+    /**
+     * 是否有足量有效 cue 且含中文：排除空文件/机器占位/错误影片的字幕。
+     *
+     * 必须逐字符扫描，禁止 Regex("...").findAll(text).count()：
+     * Android 的 java.util.regex 走 ICU，Matcher.setInputImpl 是 native 方法，
+     * 每个匹配都会把整段输入复制进 ICU UnicodeString，再靠 GC 回收。
+     * 10 万字符的中文 SRT 里汉字约 3 万个，等于 3 万次整串 native 拷贝，
+     * native 堆 1~3 秒内涨到 1.5GB 后被 lmkd 杀掉（2026-12-06 线程栈取证）。
+     */
     private fun hasUsableCues(text: String): Boolean {
-        val cueCount = Regex("-->").findAll(text).count()
-        val hanCount = Regex("[\\u4e00-\\u9fff]").findAll(text).count()
-        return cueCount >= 5 && hanCount >= 10
+        var cueCount = 0
+        var hanCount = 0
+        var i = 0
+        val n = text.length
+        while (i < n) {
+            val c = text[i]
+            if (c == '-' && i + 2 < n && text[i + 1] == '-' && text[i + 2] == '>') {
+                cueCount++
+                i += 3
+                continue
+            }
+            if (c in '\u4e00'..'\u9fff') hanCount++
+            // 提前退出：满足阈值立刻返回，不必扫完剩下的文本
+            if (cueCount >= 5 && hanCount >= 10) return true
+            i++
+        }
+        return false
     }
 
     /** 候选字幕片名是否与目标影片兼容：片名关键词命中、年份一致、排除剧集字幕 */
@@ -295,16 +377,26 @@ object OnlineSubtitleClient {
         if (isZip) {
             var srtEntry: Pair<String, ByteArray>? = null
             var assEntry: Pair<String, ByteArray>? = null
+            var totalOut = 0L
             try {
                 ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
                     var e = zis.nextEntry
                     while (e != null) {
                         if (!e.isDirectory) {
-                            val data = zis.readBytes()
-                            val name = e.name.lowercase(Locale.US)
-                            if (name.endsWith(".srt")) { srtEntry = e.name to data; break }
-                            if (name.endsWith(".ass") || name.endsWith(".ssa")) {
-                                if (assEntry == null) assEntry = e.name to data
+                            val data = readZipEntryBounded(zis, MAX_ZIP_ENTRY_BYTES)
+                            if (data == null) {
+                                Log.w(TAG, "zip 条目过大或解压失败，跳过: ${e.name}")
+                            } else {
+                                totalOut += data.size
+                                if (totalOut > MAX_ZIP_TOTAL_BYTES) {
+                                    Log.w(TAG, "zip 解压总量超限(${totalOut}B)，放弃")
+                                    return null
+                                }
+                                val name = e.name.lowercase(Locale.US)
+                                if (name.endsWith(".srt")) { srtEntry = e.name to data; break }
+                                if (name.endsWith(".ass") || name.endsWith(".ssa")) {
+                                    if (assEntry == null) assEntry = e.name to data
+                                }
                             }
                         }
                         e = zis.nextEntry
@@ -327,6 +419,21 @@ object OnlineSubtitleClient {
             assToSrt(text)
         } else text
         return srt?.let { normalizeSrtTiming(it) }
+    }
+
+    /** 单个 zip 条目按上限读取，超过 [max] 返回 null（不继续解压，防解压炸弹） */
+    private fun readZipEntryBounded(zis: ZipInputStream, max: Int): ByteArray? {
+        val out = java.io.ByteArrayOutputStream(minOf(max, 64 * 1024))
+        val buf = ByteArray(16 * 1024)
+        var total = 0
+        while (true) {
+            val n = zis.read(buf)
+            if (n == -1) break
+            total += n
+            if (total > max) return null
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
     }
 
     private fun decodeSubtitleBytes(bytes: ByteArray): String {
@@ -395,6 +502,7 @@ object OnlineSubtitleClient {
     /** OpenSubtitles 登录，token 进程内缓存；登录接口限流 1 次/秒 */
     private fun openSubtitlesToken(): String? {
         osToken?.let { return it }
+        mpoint("OS:登录前")
         val wait = OS_LOGIN_INTERVAL_MS - (System.currentTimeMillis() - lastOsLoginAt)
         if (wait > 0) {
             try { Thread.sleep(wait) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
@@ -446,6 +554,7 @@ object OnlineSubtitleClient {
                 "Accept" to "application/json"
             )
         ) ?: return null
+        mpoint("OS:搜索返回")
         val data = runCatching { JSONObject(searchBody).optJSONArray("data") }.getOrNull() ?: run {
             Log.w(TAG, "OpenSubtitles 搜索响应解析失败: ${searchBody.take(200)}")
             return null
@@ -487,6 +596,7 @@ object OnlineSubtitleClient {
         }
 
         val token = openSubtitlesToken() ?: return null
+        mpoint("OS:token后")
         val dlBody = JSONObject()
             .put("file_id", bestFileId)
             .put("sub_format", "srt")
@@ -752,8 +862,10 @@ object OnlineSubtitleClient {
      * @param rawTitle 原始片名（可能含 |MULTI| 前缀、括号年份）
      */
     fun findChineseSubtitle(context: Context, contentKey: String, rawTitle: String): Result? {
+        mpoint("findSub:入口")
         // 命中本地缓存直接用，不消耗配额
         val cached = cachedSubtitle(context, contentKey)
+        mpoint("findSub:缓存检查后 cached=${cached != null}")
         if (cached != null) {
             Log.d(TAG, "字幕缓存命中: ${cached.name}")
             return Result(cached, cached.name)
@@ -768,7 +880,9 @@ object OnlineSubtitleClient {
         Log.d(TAG, "解析片名: raw=$rawTitle clean=$cleanTitle year=$year")
 
         // 第一步：IMDb 拿到准确片名和 IMDb ID（免费），查不到就用清洗后的片名兜底
+        mpoint("findSub:IMDb前")
         val imdb = resolveImdb(cleanTitle, year)
+        mpoint("findSub:IMDb后")
         val queryTitle = imdb?.title ?: cleanTitle
         val queryYear = imdb?.year ?: year
         val query = if (queryYear != null) "$queryTitle $queryYear" else queryTitle
@@ -777,11 +891,16 @@ object OnlineSubtitleClient {
         // 第二步/第三步：默认优先 OpenSubtitles（命中率高、不依赖 CFclient），
         // 仅在未命中/额度不足时才走 Assrt；搜索本身免费，只有下载才扣额度。
         return if (PREFER_OPENSUBTITLES_FIRST) {
-            findOpenSubtitle(context, contentKey, imdb?.imdbId, queryTitle, queryYear)
-                ?: run {
-                    Log.d(TAG, "OpenSubtitles 未命中，尝试 Assrt")
-                    findAssrtSubtitle(context, contentKey, query)
-                }
+            mpoint("findSub:OS前")
+            val os = findOpenSubtitle(context, contentKey, imdb?.imdbId, queryTitle, queryYear)
+            mpoint("findSub:OS后")
+            os ?: run {
+                Log.d(TAG, "OpenSubtitles 未命中，尝试 Assrt")
+                mpoint("findSub:Assrt前")
+                val r = findAssrtSubtitle(context, contentKey, query)
+                mpoint("findSub:Assrt后")
+                r
+            }
         } else {
             findAssrtSubtitle(context, contentKey, query) ?: run {
                 Log.d(TAG, "Assrt 未命中，尝试 OpenSubtitles")
