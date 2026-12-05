@@ -189,6 +189,11 @@ CI 在构建完成后、上传前会执行 `Rename APK` 步骤，把 Gradle 默�
 | release（tag 构建） | `影直播-V<版本号>.apk`，如 `影直播-V1.4.5.apk` |
 | debug（PR 校验） | `影直播-V<版本号>-debug.apk` |
 
+> **GitHub Release 资产名会丢中文**：GitHub 会强制规范化资产文件名，非 ASCII 字符（中文）会被剥离，
+> 直接上传 `影直播-V1.4.5.apk` 只会得到 `-V1.4.5.apk`。因此 Release 里实际放的是 ASCII 名副本
+> `YingZhiBo-V1.4.5.apk`，并给资产挂中文 label（Release 页面显示 `影直播-V1.4.5.apk`）。
+> 想要完整中文文件名，从 **Actions → Artifacts → `apks-V1.4.5.zip`** 下载，解压后即为 `影直播-V1.4.5.apk`。
+
 本地 `assembleRelease` / `assembleDebug` 仍输出 Gradle 默认的 `app-release.apk` / `app-debug.apk`；若希望本地与 CI 完全一致，可改为在 `app/build.gradle.kts` 里直接设置 `outputFileName`（与 CI 重命名步骤二选一，不要同时启用）。
 
 CI 使用 JDK 17，`setup-android` 安装 Android 34 平台与 build-tools 34.0.0；Gradle 依赖仓库顺序按 `CI=true` 自动切换为官方源优先、阿里云镜像兜底（见 `settings.gradle.kts`）。

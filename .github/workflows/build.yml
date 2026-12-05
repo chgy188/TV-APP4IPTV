@@ -97,8 +97,9 @@ jobs:
         run: ./gradlew assembleDebug --no-daemon
 
       # ---- 统一产物名：Gradle 默认 app-release.apk / app-debug.apk → 影直播-V<版本>.apk ----
-      # 用户下载到的文件名需要带大写的 V 前缀（如 影直播-V1.4.5.apk）；
-      # 进 APK 内部的 versionName 仍是不带 V 的 1.4.5，二者互不影响。
+      # 用户期望的完整中文名（影直播-V1.4.5.apk）在 Actions 产物 zip 里可以完整保留。
+      # 但 GitHub 会强制规范化 Release 资产的文件名（剥离非 ASCII，中文会消失，只剩 "-V1.4.5.apk"），
+      # 所以 Release 里另外放一份 ASCII 名副本，并给它挂一个中文 label 用于页面展示。
       - name: Rename APK
         shell: bash
         env:
@@ -114,14 +115,28 @@ jobs:
           done
           find app/build/outputs/apk -name '*.apk' -print
 
-      # ---- 上传产物 ----
+      # Release 资产用 ASCII 文件名（GitHub 会把中文剥掉），避免出现 "-V1.4.5.apk" 这种残缺名
+      - name: Prepare release asset (ASCII filename)
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.versionName }}
+        run: |
+          set -euo pipefail
+          for apk in app/build/outputs/apk/release/影直播-V*.apk; do
+            [ -e "$apk" ] || continue
+            cp -f "$apk" "app/build/outputs/apk/release/YingZhiBo-V${VERSION_NAME}.apk"
+            echo "release asset: YingZhiBo-V${VERSION_NAME}.apk"
+          done
+
+      # ---- 上传产物（zip 内文件名保持完整中文） ----
       - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
         with:
           name: apks-V${{ steps.version.outputs.versionName }}
           path: |
-            app/build/outputs/apk/release/*.apk
-            app/build/outputs/apk/debug/*.apk
+            app/build/outputs/apk/release/影直播-V*.apk
+            app/build/outputs/apk/debug/影直播-V*.apk
 
       # ---- 打 tag 时自动创建 GitHub Release 并附 APK ----
       - name: Create GitHub Release (tag only)
@@ -129,6 +144,22 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: 影直播 V${{ steps.version.outputs.versionName }}
-          files: app/build/outputs/apk/release/*.apk
+          files: app/build/outputs/apk/release/YingZhiBo-V*.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # Release 资产名被 GitHub 剥离了中文，给资产挂中文 label，页面上仍显示「影直播-V1.4.5.apk」
+      - name: Set Chinese label on release asset
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION_NAME: ${{ steps.version.outputs.versionName }}
+        run: |
+          set -euo pipefail
+          ids=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${GITHUB_REF_NAME}" --jq '.assets[].id')
+          for id in $ids; do
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/assets/${id}" \
+              -f label="影直播-V${VERSION_NAME}.apk" > /dev/null
+            echo "labeled asset $id"
+          done
