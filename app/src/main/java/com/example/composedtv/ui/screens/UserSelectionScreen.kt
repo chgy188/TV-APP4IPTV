@@ -11,6 +11,7 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -52,6 +53,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalDensity
+import com.example.composedtv.ui.components.VersionUpdateBar
 import com.example.composedtv.ui.components.ambientGradientBackdrop
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.TextStyle
@@ -132,6 +134,18 @@ fun UserSelectionScreen(
                 fontSize = if (compact) 14.sp else 18.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+        }
+
+        // 版本号 + 在线检查更新：固定在右上角，与标题同高，不与用户卡片/二维码重叠
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(
+                    end = if (compact) 20.dp else 32.dp,
+                    top = if (compact) 16.dp else 32.dp
+                )
+        ) {
+            VersionUpdateBar(compact = compact)
         }
 
         // 中部：用户卡片横排，服务器配置按钮紧贴卡片下方

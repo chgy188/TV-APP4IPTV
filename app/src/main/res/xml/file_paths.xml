@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 在线更新：暴露应用私有的外部 Download 目录，供 FileProvider 生成 content:// 交给系统安装器 -->
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <external-files-path
+        name="downloads"
+        path="Download/" />
+</paths>

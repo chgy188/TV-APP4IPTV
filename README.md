@@ -138,11 +138,25 @@ adb logcat -d -v threadtime -T '11-07 20:00:00.000' |
   Select-String 'PlayerEngine|Diag|ExoPlayer|AndroidRuntime|FATAL'
 ```
 
+## 版本号与在线更新
+
+首页（选择用户页）右上角显示当前版本 `V<versionName>`，旁边是「检查更新」入口，遥控器可聚焦。
+
+实现见 `update/AppUpdater.kt` + `ui/components/VersionUpdateBar.kt`：
+
+- **版本检查**按优先级尝试两个数据源：
+  1. GitHub Releases：`https://api.github.com/repos/chgy188/TV-APP4IPTV/releases/latest`（**仓库必须公开**，匿名请求私有仓库只会得到 404）
+  2. 自建接口兜底：`http://144.24.81.84/api/app-version`，返回
+     `{"versionName":"1.4.5","notes":"更新说明","apkUrl":"http://.../影直播-V1.4.5.apk","size":12345678}`
+- **下载**：用 OkHttp 自行下载到应用私有外部目录（`Android/data/<包名>/files/Download/`），带百分比进度。
+  不用系统 `DownloadManager`——部分 TV 盒子精简了该服务，且它不继承 App 的 `usesCleartextTraffic`，对 http 源会报 `Cleartext HTTP traffic not permitted`。
+- **安装**：`FileProvider` 输出 `content://` 交给系统安装器；未授予「安装未知应用」权限时引导到系统设置页（`REQUEST_INSTALL_PACKAGES`）。
+
 ## GitHub Actions 自动构建
 
 `.github/workflows/build.yml` 的触发条件：
 
-- **push `v*` tag**：签名 release 构建、上传 APK 产物，并自动创建名为 `Release <版本号>` 的 GitHub Release；版本号取 tag 名（`v1.2.3` → `1.2.3`）。
+- **push `v*` tag**：签名 release 构建、上传 APK 产物，并自动创建名为 `影直播 V<版本号>` 的 GitHub Release；版本号取 tag 名（`v1.4.5` → `1.4.5`）。
 - **向 `main` 开 PR**：仅构建 debug 用于校验；非 tag 构建版本号为 `0.0.<YYYYMMDDHHMM>`。
 - 普通 push 到 `main` 不触发完整 release 构建（避免与 tag 推送重复）。
 
@@ -166,14 +180,14 @@ adb logcat -d -v threadtime -T '11-07 20:00:00.000' |
 
 ### 2. 产物位置
 
-Actions 页面 → 对应 run → **Artifacts** 下载 `apks-<版本号>`（含签名 release 单包，或 PR 场景的 debug）；打 tag 时也可在 **Releases** 页面直接下载签名 APK。
+Actions 页面 → 对应 run → **Artifacts** 下载 `apks-V<版本号>`（含签名 release 单包，或 PR 场景的 debug）；打 tag 时也可在 **Releases** 页面直接下载签名 APK。
 
-CI 在构建完成后、上传前会执行 `Rename APK` 步骤，把 Gradle 默认产物改名：
+CI 在构建完成后、上传前会执行 `Rename APK` 步骤，把 Gradle 默认产物改名（**文件名带大写 `V` 前缀**，与 APK 内部的 `versionName` 无关）：
 
 | 场景 | APK 文件名 |
 |------|-----------|
-| release（tag 构建） | `影直播-<版本号>.apk` |
-| debug（PR 校验） | `影直播-<版本号>-debug.apk` |
+| release（tag 构建） | `影直播-V<版本号>.apk`，如 `影直播-V1.4.5.apk` |
+| debug（PR 校验） | `影直播-V<版本号>-debug.apk` |
 
 本地 `assembleRelease` / `assembleDebug` 仍输出 Gradle 默认的 `app-release.apk` / `app-debug.apk`；若希望本地与 CI 完全一致，可改为在 `app/build.gradle.kts` 里直接设置 `outputFileName`（与 CI 重命名步骤二选一，不要同时启用）。
 

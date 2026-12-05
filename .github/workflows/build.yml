@@ -96,8 +96,9 @@ jobs:
         if: github.event_name == 'pull_request'
         run: ./gradlew assembleDebug --no-daemon
 
-      # ---- 统一产物名：Gradle 默认 app-release.apk / app-debug.apk → 影直播-<版本>.apk ----
-      # 上传/发布用的 *.apk glob 不变，重命名后 Actions 产物与 Release 资产都显示中文名
+      # ---- 统一产物名：Gradle 默认 app-release.apk / app-debug.apk → 影直播-V<版本>.apk ----
+      # 用户下载到的文件名需要带大写的 V 前缀（如 影直播-V1.4.5.apk）；
+      # 进 APK 内部的 versionName 仍是不带 V 的 1.4.5，二者互不影响。
       - name: Rename APK
         shell: bash
         env:
@@ -107,7 +108,7 @@ jobs:
           for apk in app/build/outputs/apk/release/*.apk app/build/outputs/apk/debug/*.apk; do
             [ -e "$apk" ] || continue
             if [[ "$apk" == */debug/* ]]; then suffix="-debug"; else suffix=""; fi
-            target="$(dirname "$apk")/影直播-${VERSION_NAME}${suffix}.apk"
+            target="$(dirname "$apk")/影直播-V${VERSION_NAME}${suffix}.apk"
             mv -f "$apk" "$target"
             echo "renamed: $apk -> $target"
           done
@@ -117,7 +118,7 @@ jobs:
       - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: apks-${{ steps.version.outputs.versionName }}
+          name: apks-V${{ steps.version.outputs.versionName }}
           path: |
             app/build/outputs/apk/release/*.apk
             app/build/outputs/apk/debug/*.apk
@@ -127,7 +128,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          name: Release ${{ steps.version.outputs.versionName }}
+          name: 影直播 V${{ steps.version.outputs.versionName }}
           files: app/build/outputs/apk/release/*.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

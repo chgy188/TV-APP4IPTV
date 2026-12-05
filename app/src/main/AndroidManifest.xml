@@ -8,6 +8,8 @@
     <!-- 本地视频文件播放所需读取权限（content:// 凭调用方授予的临时权限即可，以下为 file:// 兜底） -->
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <!-- 在线更新：下载 APK 后拉起系统安装器（Android 8.0+ 需用户在系统设置里允许"安装未知应用"） -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <uses-feature android:name="android.hardware.type.television" android:required="false" />
     <uses-feature android:name="android.software.leanback" android:required="false" />
@@ -72,6 +74,17 @@
                 <data android:scheme="file" android:pathPattern=".*\\.m3u8" />
             </intent-filter>
         </activity>
+
+        <!-- 在线更新：把下载到私有 Download 目录的 APK 以 content:// 交给系统安装器 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
     </application>
 

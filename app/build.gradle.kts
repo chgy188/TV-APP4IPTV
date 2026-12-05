@@ -14,8 +14,8 @@ val keystoreProperties = Properties().apply {
     }
 }
 
-// 自动版本号：本地用固定版本；CI 打 tag 时通过 APP_VERSION_NAME 覆盖（如 v1.2.3）
-val appVersionName: String = System.getenv("APP_VERSION_NAME") ?: "1.0.0"
+// 自动版本号：本地构建用该默认值；CI 打 tag 时通过 APP_VERSION_NAME 覆盖（如 v1.4.5）
+val appVersionName: String = System.getenv("APP_VERSION_NAME") ?: "1.4.5"
 // 注：已不按 ABI 分包，统一产出单一 APK（详见下方 splits 说明）
 
 // 强制锁定 media3 到 1.6.1：项目内某依赖（androidx.tv:tv-material 一系）会经版本一致性解析
