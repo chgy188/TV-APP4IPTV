@@ -39,3 +39,9 @@ search_log.txt
 
 # 系统
 Thumbs.db
+
+# 本地调试临时文件
+.kotlin/
+shot_now.png
+vod_watch.ps1
+vod_watch.log

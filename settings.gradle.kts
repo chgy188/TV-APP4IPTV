@@ -11,7 +11,9 @@ pluginManagement {
 }
 
 dependencyResolutionManagement {
-    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    // 本机全局 init.gradle 会向项目注入阿里云镜像仓库，FAIL_ON_PROJECT_REPOS 会因此直接构建失败；
+    // 改为 PREFER_SETTINGS：仍以本文件仓库列表为主，注入的镜像仅兜底（依赖解析结果不变）。
+    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
     repositories {
         // 本地与 CI 的最优仓库顺序相反：
         // - 本地（国内）：阿里云优先。否则新增依赖会先走 dl.google.com，
