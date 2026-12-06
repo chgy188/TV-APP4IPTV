@@ -313,6 +313,30 @@ object ApiClient {
         if (favorites) cachedFavorites = null
     }
 
+    /**
+     * 只清除「频道表（节目单）」缓存：内存 + 当日磁盘缓存。
+     *
+     * 与 [invalidateCache] 的区别：这里连磁盘上的 channels_*.json 一起删掉，
+     * 下次 [getChannels] 必然走网络；登录态、源列表、收藏都不受影响。
+     *
+     * @param sourceId 指定源；传 null 表示清空所有源的频道表缓存
+     */
+    fun invalidateChannelCache(sourceId: String? = null) {
+        synchronized(cachedChannels) {
+            if (sourceId == null) cachedChannels.clear() else cachedChannels.remove(sourceId)
+        }
+        runCatching {
+            val prefix = if (sourceId == null) "channels_" else "channels_${safeFileName(sourceId)}_"
+            // 频道表按用户隔离存放在用户目录，但历史版本/共享目录里也可能残留同名文件，一并清理
+            listOfNotNull(dailyCacheDir(), sharedCacheDir()).forEach { dir ->
+                dir.listFiles()?.forEach { f ->
+                    if (f.isFile && f.name.startsWith(prefix)) f.delete()
+                }
+            }
+            Log.d(TAG, "已清空频道表缓存: ${sourceId ?: "全部"}")
+        }
+    }
+
     /* ====================== 认证态 ====================== */
 
     var token: String?

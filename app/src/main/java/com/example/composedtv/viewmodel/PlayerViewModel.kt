@@ -892,8 +892,13 @@ class PlayerViewModel(private val app: Application) : AndroidViewModel(app) {
 
     /** 加载指定源的分类列表（收藏始终是第一个）
      * @param force 为 true 时忽略缓存、强制重新加载（用户主动切换源时使用）
+     * @param keepCategoryName 刷新节目单时传入用户原先停留的分类名，避免数据变化后跳回第一个分类
      */
-    fun loadCategoriesForSource(sourceIndex: Int, force: Boolean = false) {
+    fun loadCategoriesForSource(
+        sourceIndex: Int,
+        force: Boolean = false,
+        keepCategoryName: String? = null
+    ) {
         val state = _uiState.value
         val source = state.sidePanel.sources.getOrNull(sourceIndex) ?: return
         // 缓存命中：已加载分类确实属于该源（用源 id 判定，避免 selectedSourceIndex 滞后导致误判）→ 直接复用
@@ -932,7 +937,11 @@ class PlayerViewModel(private val app: Application) : AndroidViewModel(app) {
                 val pending = pendingCurrentChannel
                 val defaultCatIdx = categories.indexOfFirst { !it.isSearch && !it.isFavorites }
                     .takeIf { it >= 0 } ?: 0
-                val prefCatIdx = if (pending != null && categories.isNotEmpty()) {
+                val prefCatIdx = keepCategoryName?.let { name ->
+                    // 刷新节目单：优先停在刷新前选中的分类（该分类若已被删除则回落默认）
+                    categories.indexOfFirst { !it.isSearch && !it.isFavorites && it.name == name }
+                        .takeIf { it >= 0 }
+                } ?: if (pending != null && categories.isNotEmpty()) {
                     when {
                         pending.isFavorite || pending.favId != null -> {
                             categories.indexOfFirst { it.isFavorites }.takeIf { it >= 0 } ?: defaultCatIdx
@@ -1369,6 +1378,95 @@ class PlayerViewModel(private val app: Application) : AndroidViewModel(app) {
 
     fun hideSettingsDrawer() {
         _uiState.value = _uiState.value.copy(settingsVisible = false)
+    }
+
+    // ===== 节目单（频道表）手动刷新 =====
+
+    /** 节目单刷新状态提示，设置抽屉里作为该分组的说明文字显示 */
+    private val _guideRefreshStatus = MutableStateFlow("")
+    val guideRefreshStatus: StateFlow<String> = _guideRefreshStatus.asStateFlow()
+
+    private var guideRefreshing = false
+
+    /**
+     * 手动刷新节目单（全量）。
+     *
+     * 背景：源列表与频道表都按天缓存（channels_<sourceId>_<yyyyMMdd>.json），当天后台
+     * 改了节目单，App 会一直命中缓存看不到新数据。这里按「源列表 → 每个源的频道表 →
+     * 当前源的分类与频道」的顺序整条链路重新加载，只更新侧边栏数据，不碰解码器。
+     *
+     * @param currentChannel 正在播放的频道，用于刷新后仍定位到它所属的源
+     */
+    fun refreshProgramGuide(currentChannel: PlaylistItem? = null) {
+        if (guideRefreshing) return
+        guideRefreshing = true
+        viewModelScope.launch {
+            val st = _uiState.value
+            // 刷新后要回到的源：侧边栏已加载的 > 正在播放的 > 待定位的
+            val sid = st.sidePanel.loadedSourceId
+                ?: currentChannel?.sourceId
+                ?: pendingCurrentChannel?.sourceId
+            // 记住刷新前停留的分类名，数据重建后尽量停回原处
+            val keepCat = st.sidePanel.categories
+                .getOrNull(st.sidePanel.selectedCategoryIndex)?.name
+            _guideRefreshStatus.value = "刷新中…"
+            try {
+                // 1. 清空全部缓存：所有源的频道表（内存 + 磁盘）、源列表、收藏列表
+                ApiClient.invalidateChannelCache(null)
+                ApiClient.invalidateCache(sources = true, favorites = true)
+
+                // 2. 重新拉源列表（公开源 + 我的源，走网络）
+                val sources = ApiClient.getAllSources()
+                if (sources.isEmpty()) {
+                    _guideRefreshStatus.value = "刷新失败：未取到节目源"
+                    return@launch
+                }
+                // 正在看的源放到最后遍历，使其留在内存缓存的唯一槽位上
+                val ordered = sources.sortedBy { it.id == sid }
+
+                // 3. 逐源重建频道表：一次只解析一个源，避免低内存盒子同时驻留多份列表
+                var channelTotal = 0
+                var failed = 0
+                ordered.forEachIndexed { i, s ->
+                    _guideRefreshStatus.value =
+                        "刷新中 ${i + 1}/${ordered.size}：${s.name}"
+                    runCatching { ApiClient.getChannels(s.id) }
+                        .onSuccess { channelTotal += it.size }
+                        .onFailure {
+                            failed++
+                            Log.w(TAG, "刷新源失败: ${s.id} ${s.name}", it)
+                        }
+                }
+
+                // 4. 重建侧边栏：源列表 → 分类 → 频道，停在原来的源与分类上
+                val prefIdx = sid?.let { id -> sources.indexOfFirst { it.id == id } }
+                    ?.takeIf { it >= 0 } ?: 0
+                _uiState.value = _uiState.value.copy(
+                    sidePanel = SidePanelData(
+                        sources = sources,
+                        selectedSourceIndex = prefIdx,
+                        isLoadingCategories = true,
+                        isLoadingChannels = true
+                    )
+                )
+                sidebarLoadedScope = ApiClient.storageScope
+                loadCategoriesForSource(prefIdx, force = true, keepCategoryName = keepCat)
+
+                val time = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
+                    .format(java.util.Date())
+                _guideRefreshStatus.value = buildString {
+                    append("已刷新 ${sources.size} 个源 · ${channelTotal} 个频道 · $time")
+                    if (failed > 0) append(" · ${failed} 个源失败")
+                }
+                Log.d(TAG, "节目单全量刷新完成: ${sources.size} 个源, $channelTotal 个频道, 失败 $failed")
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                Log.w(TAG, "refreshProgramGuide failed", e)
+                _guideRefreshStatus.value = "刷新失败：${e.message ?: "网络异常"}"
+            } finally {
+                guideRefreshing = false
+            }
+        }
     }
 
     fun updateDirectTimeout(ms: Long) {

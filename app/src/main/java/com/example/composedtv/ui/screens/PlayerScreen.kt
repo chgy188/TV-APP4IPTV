@@ -189,6 +189,8 @@ fun PlayerScreen(
 ) {
     val context = LocalContext.current
     val uiState by vm.uiState.collectAsState()
+    // 节目单手动刷新的状态提示（设置抽屉里显示）
+    val guideStatus by vm.guideRefreshStatus.collectAsState()
 
     // 诊断中心初始化（无 ADB 环境下采集播放指标：解码器 / 丢帧 / Surface 注入等）
     LaunchedEffect(Unit) { DebugDiagnostics.init(context) }
@@ -1157,6 +1159,11 @@ fun PlayerScreen(
             asrDownloading = liveSubtitleUi.downloading,
             asrDownloadPercent = liveSubtitleUi.downloadPercent,
             asrModelApproxMb = if (uiState.playbackSettings.asrEngineMode == AsrEngineMode.VOSK) 39 else 69,
+            onRefreshProgramGuide = {
+                val cur = engine.getCurrentPlaylist().getOrNull(engine.getCurrentIndex())
+                vm.refreshProgramGuide(cur)
+            },
+            guideStatusText = guideStatus,
             diagEnabled = diagVisible,
             onToggleDiag = toggleDiag,
             onResetDiag = { DebugDiagnostics.resetCounters() },

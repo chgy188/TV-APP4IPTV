@@ -109,6 +109,9 @@ fun SettingsDrawer(
     asrDownloading: Boolean = false,
     asrDownloadPercent: Int = -1,
     asrModelApproxMb: Int = 69,
+    // ===== 节目单（频道表） =====
+    onRefreshProgramGuide: () -> Unit = {},
+    guideStatusText: String = "",
     // ===== 诊断（无 ADB 环境调试用） =====
     diagEnabled: Boolean = false,
     onToggleDiag: () -> Unit = {},
@@ -121,7 +124,7 @@ fun SettingsDrawer(
         settings.directTimeoutMs, settings.proxyTimeoutMs,
         settings.rendererMode, settings.startChannelMode, settings.smoothPriority,
         settings.autoAvSync, settings.subtitleSource, settings.onlineSubtitleMode, settings.asrEngineMode,
-        isGuest, diagEnabled,
+        isGuest, diagEnabled, guideStatusText,
         asrStatusText, asrModelReady, asrDownloading, asrDownloadPercent, asrModelApproxMb
     ) {
         listOfNotNull(
@@ -216,6 +219,15 @@ fun SettingsDrawer(
                 selectedIndex = PlaybackSettingOptions.asrEngineOptions
                     .indexOfFirst { it.first == settings.asrEngineMode }.coerceAtLeast(0)
             ) else null,
+            SettingGroupDef(
+                title = "节目单",
+                options = listOf("刷新节目单" to onRefreshProgramGuide),
+                // 动作组：无选中态，仅作可执行项
+                selectedIndex = -1,
+                note = guideStatusText.ifBlank {
+                    "后台节目单有变动时点此拉取最新列表，不影响正在播放"
+                }
+            ),
             SettingGroupDef(
                 title = "诊断选项",
                 options = listOf(
