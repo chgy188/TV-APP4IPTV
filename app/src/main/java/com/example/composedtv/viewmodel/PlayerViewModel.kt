@@ -1411,9 +1411,10 @@ class PlayerViewModel(private val app: Application) : AndroidViewModel(app) {
                 .getOrNull(st.sidePanel.selectedCategoryIndex)?.name
             _guideRefreshStatus.value = "刷新中…"
             try {
-                // 1. 清空全部缓存：所有源的频道表（内存 + 磁盘）、源列表、收藏列表
+                // 1. 清空全部缓存：所有源的频道表（内存 + 磁盘）、源列表（内存 + 当日磁盘文件）、收藏
                 ApiClient.invalidateChannelCache(null)
-                ApiClient.invalidateCache(sources = true, favorites = true)
+                ApiClient.invalidateSourceCache()
+                ApiClient.invalidateCache(favorites = true)
 
                 // 2. 重新拉源列表（公开源 + 我的源，走网络）
                 val sources = ApiClient.getAllSources()

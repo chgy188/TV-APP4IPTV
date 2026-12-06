@@ -337,6 +337,25 @@ object ApiClient {
         }
     }
 
+    /**
+     * 清除「源列表」缓存：内存 + 当日磁盘文件（sources_*.json）。
+     *
+     * 后台删除/新增源后，只清内存不够——当天磁盘文件还在，[getPublicSources] /
+     * [getMySources] 仍会命中旧文件，界面就永远看不到变化。
+     */
+    fun invalidateSourceCache() {
+        cachedPublicSources = null
+        cachedMySources = null
+        runCatching {
+            listOfNotNull(dailyCacheDir(), sharedCacheDir()).forEach { dir ->
+                dir.listFiles()?.forEach { f ->
+                    if (f.isFile && f.name.startsWith("sources_")) f.delete()
+                }
+            }
+            Log.d(TAG, "已清空源列表缓存（内存 + 磁盘）")
+        }
+    }
+
     /* ====================== 认证态 ====================== */
 
     var token: String?
