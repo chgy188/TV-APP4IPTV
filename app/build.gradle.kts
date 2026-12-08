@@ -27,6 +27,7 @@ configurations.all {
         force(
             "androidx.media3:media3-exoplayer:1.6.1",
             "androidx.media3:media3-exoplayer-hls:1.6.1",
+            "androidx.media3:media3-exoplayer-dash:1.6.1",
             "androidx.media3:media3-ui:1.6.1",
             "androidx.media3:media3-common:1.6.1",
             "androidx.media3:media3-extractor:1.6.1",
@@ -171,6 +172,8 @@ dependencies {
     // 版本需与下方 Jellyfin ffmpeg 解码器严格对齐）
     implementation("androidx.media3:media3-exoplayer:1.6.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.6.1")
+    // DASH(MPEG-DASH / .mpd)：与 exoplayer 同版本，供 DefaultMediaSourceFactory 解析 MPD
+    implementation("androidx.media3:media3-exoplayer-dash:1.6.1")
     implementation("androidx.media3:media3-ui:1.6.1")
     implementation("androidx.media3:media3-common:1.6.1")
     implementation("androidx.media3:media3-extractor:1.6.1")

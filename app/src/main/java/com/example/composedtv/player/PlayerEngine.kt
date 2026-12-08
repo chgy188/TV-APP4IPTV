@@ -1722,9 +1722,9 @@ class PlayerEngine(private val context: Context) {
     // ===== 播放策略规划 =====
 
     /**
-     * 是否为 DASH 源（.mpd）。项目只依赖 media3-exoplayer-hls，未打包 DASH 模块：
-     * DefaultMediaSourceFactory 对 .mpd 会反射加载 DashMediaSource$Factory，
-     * 类缺失时把 IllegalStateException 抛到主线程导致闪退，故需在起播前识别并跳过。
+     * 是否为 DASH 源（.mpd / application/dash+xml）。
+     * 已打包 media3-exoplayer-dash 并向 DefaultMediaSourceFactory 显式注册
+     * DashMediaSource.Factory，因此 MPD 走正常 DASH 自适应播放，不再跳过。
      */
     private fun isDashStreamUrl(rawUrl: String): Boolean {
         val lower = rawUrl.lowercase()
@@ -1838,15 +1838,8 @@ class PlayerEngine(private val context: Context) {
             return
         }
         currentPlayingUrl = url
-        // DASH(.mpd) 源：项目未打包 media3-exoplayer-dash，DefaultMediaSourceFactory 会反射
-        // DashMediaSource$Factory 失败并抛 IllegalStateException 到主线程直接闪退。
-        // 在起播前按普通失败处理（直播自动切台 / 点播提示），根本不创建播放器。
-        if (isDashStreamUrl(url)) {
-            Log.w(TAG, "跳过不支持的 DASH(.mpd) 源: $url")
-            showHint("该频道为 DASH 格式，暂不支持，已跳过")
-            handlePlayFailure()
-            return
-        }
+        // DASH(.mpd) 已支持：走下面的正常竞速播放链路（DashMediaSource.Factory 在
+        // createCandidatePlayer 中显式注册），直连失败同样可落到代理兜底。
         // 外部媒体（forceDirect）：用户自有内容，强制直连、完全不走代理
         proxyPreferredByUser = proxyFirst || forceProxy
         val attempts = if (forceDirect) {
@@ -1870,7 +1863,8 @@ class PlayerEngine(private val context: Context) {
     private fun createCandidatePlayer(url: String, useProxy: Boolean, winner: Boolean): ExoPlayer {
         val lower = url.lowercase()
         val isHls = lower.contains(".m3u8") || lower.contains(".m3u")
-        // 代理只支持 HLS（hlsProxyUrl 仅包裹 .m3u8）；非 HLS 仍走原 url
+        val isDash = isDashStreamUrl(url)
+        // 代理只支持 HLS（hlsProxyUrl 仅包裹 .m3u8）；DASH / 其它非 HLS 仍走原 url
         val finalUrl = if (useProxy && isHls) ApiClient.hlsProxyUrl(url) else url
         val legacy = isLegacyDevice()
 
@@ -1938,6 +1932,9 @@ class PlayerEngine(private val context: Context) {
         // 不强制单一 Extractor：DefaultMediaSourceFactory 默认会从流首字节嗅探容器
         // （FLV 的 "FLV" magic、MP4 的 ftyp、TS 的 0x47…），按实际协议选择解析器，
         // 从根本上识别 FLV，而非依赖 URL 关键字。
+        // DefaultMediaSourceFactory 按 MIME 反射加载已打包的 delegate（HLS/DASH），
+        // media3-exoplayer-dash 已在 build.gradle.kts 中锁定同版本，故 .mpd 会走
+        // DashMediaSource.Factory；缺模块时才会抛 IllegalStateException（旧的跳过逻辑即由此而来）。
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
             .setLoadErrorHandlingPolicy(LenientLoadErrorHandlingPolicy())
 
@@ -2021,7 +2018,8 @@ class PlayerEngine(private val context: Context) {
         val builder = MediaItem.Builder().setUri(finalUrl)
         when {
             isHls -> builder.setMimeType(MimeTypes.APPLICATION_M3U8)
-            // 非 HLS（FLV/MP4/TS 等）不设置 mime，交给容器嗅探
+            isDash -> builder.setMimeType(MimeTypes.APPLICATION_MPD)
+            // 其它（FLV/MP4/TS 等）不设置 mime，交给容器嗅探
         }
         if (isHls) {
             builder.setLiveConfiguration(
