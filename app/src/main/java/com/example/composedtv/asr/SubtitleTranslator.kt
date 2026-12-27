@@ -24,13 +24,17 @@ import java.util.LinkedHashMap
  * - 进程内 LRU 缓存，重复句不重复请求后端。
  */
 class SubtitleTranslator(
+    private val queueCapacity: Int = QUEUE_CAPACITY,
+    private val requestTimeoutMs: Long = REQUEST_TIMEOUT_MS,
+    private val maxQueueAgeMs: Long = MAX_QUEUE_AGE_MS,
     private val onResult: (id: Long, translated: String) -> Unit
 ) {
     private data class Request(val id: Long, val text: String, val enqueuedAt: Long)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    // queueCapacity=1 + DROP_OLDEST 即为「只保留最新一条」的单槽位通道
     private val queue = Channel<Request>(
-        capacity = QUEUE_CAPACITY,
+        capacity = queueCapacity,
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
     private val cache = object : LinkedHashMap<String, String>(64, 0.75f, true) {
@@ -88,7 +92,7 @@ class SubtitleTranslator(
                 try {
                     if (!enabled) continue
                     val age = android.os.SystemClock.elapsedRealtime() - req.enqueuedAt
-                    if (age > MAX_QUEUE_AGE_MS) {
+                    if (age > maxQueueAgeMs) {
                         Log.w("SubtitleTranslator", "排队过期跳过 id=${req.id} age=${age}ms")
                         continue
                     }
@@ -99,7 +103,7 @@ class SubtitleTranslator(
                     }
                     val t0 = android.os.SystemClock.elapsedRealtime()
                     val zh = try {
-                        withTimeout(REQUEST_TIMEOUT_MS) { ApiClient.translateSubtitle(req.text) }
+                        withTimeout(requestTimeoutMs) { ApiClient.translateSubtitle(req.text) }
                     } catch (t: Throwable) {
                         Log.w("SubtitleTranslator", "翻译失败 id=${req.id}: ${t.javaClass.simpleName} ${t.message}")
                         null

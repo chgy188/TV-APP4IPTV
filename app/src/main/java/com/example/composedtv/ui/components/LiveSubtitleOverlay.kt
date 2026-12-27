@@ -84,11 +84,14 @@ fun BoxScope.LiveSubtitleOverlay(
     }
 
     val liveText = if (ui.translateEnabled) {
-        // 翻译模式：优先显示当前生效的已确认句（先英文原文，译文回来后原地变中文）。
-        // 否则说话不停时 partial 几乎一直非空，会把中文盖在下面直到 cue 过期，永远看不到中文。
+        // 增量翻译模式：
+        // 1) 已有当前句增量中文 → 直接显示中文（说话不停也能每秒刷新，不被英文 partial 盖掉）；
+        // 2) 首版增量译文尚未返回的几百毫秒 → 用当前英文 partial 短暂兜底，避免空窗；
+        // 3) final 后 partial 已清空 → 落到 activeCue（译文回来原地变中文）。
         when {
-            activeCue != null -> activeCue.text
+            ui.incrementalZh.isNotBlank() -> ui.incrementalZh
             ui.partial.isNotBlank() -> ui.partial
+            activeCue != null -> activeCue.text
             positionMs <= 0L && ui.lines.isNotEmpty() -> ui.lines.joinToString("\n")
             else -> ""
         }

@@ -156,6 +156,9 @@ class PlayerEngine(private val context: Context) {
 
     companion object {
         private const val TAG = "PlayerEngine"
+        /** 内置字幕翻译：超时未出译文时的英文兜底等待 / 中文最短可读停留保护 */
+        private const val EMBEDDED_EN_FALLBACK_DELAY_MS = 1_200L
+        private const val EMBEDDED_MIN_ZH_HOLD_MS = 2_000L
         /** 由实例 init 注入的应用缓存目录，供 playHttpClient 创建 HTTP 缓存 */
         private lateinit var httpCacheDir: java.io.File
         /** 老设备（Android 6.0.1 及以下，如海信老电视）适配阈值：降级为单路顺序播放，避免双路解码卡顿 */
@@ -397,23 +400,51 @@ class PlayerEngine(private val context: Context) {
     @Volatile
     private var embeddedTranslateEnabled = false
 
-    @Volatile
+    private val embeddedLock = Any()
     private var latestEmbeddedReqId = 0L
-
     private var lastEmbeddedSourceText = ""
-    private var lastEmbeddedRenderedText = ""
+    private var embeddedCueActive = false
+    private var embeddedZhDisplayed = false
+    private var embeddedZhShownAtMs = 0L
+    private var embeddedEnFallbackJob: Job? = null
+    private var embeddedClearHoldJob: Job? = null
 
     private val _embeddedSubtitleText = MutableStateFlow("")
 
-    /** 内置字幕翻译后的当前显示文本（未译文返回前先放英文原文，译文回来后原地替换） */
+    /** 内置字幕当前显示文本（正常为纯中文；超时 1.2s 未出译文时短暂英文兜底） */
     val embeddedSubtitleText: StateFlow<String> = _embeddedSubtitleText.asStateFlow()
 
-    private val embeddedTranslator = SubtitleTranslator { id, zh ->
-        if (embeddedTranslateEnabled && id == latestEmbeddedReqId && zh.isNotBlank()) {
-            lastEmbeddedRenderedText = zh
+    /** 内置字幕专用：单槽位队列（只留最新一条），不跟 ASR 翻译互相挤压 */
+    private val embeddedTranslator = SubtitleTranslator(
+        queueCapacity = 1,
+        requestTimeoutMs = 2_000L,
+        maxQueueAgeMs = 4_000L,
+        onResult = ::onEmbeddedTranslationResult
+    )
+
+    private fun onEmbeddedTranslationResult(id: Long, zh: String) {
+        synchronized(embeddedLock) {
+            if (!embeddedTranslateEnabled || id != latestEmbeddedReqId) return
+            embeddedEnFallbackJob?.cancel()
+            embeddedEnFallbackJob = null
+            if (zh.isBlank()) return
+            embeddedZhDisplayed = true
+            embeddedZhShownAtMs = android.os.SystemClock.elapsedRealtime()
             _embeddedSubtitleText.value = zh
             Log.i("SubtitleTranslator", "内置字幕译文已上屏 id=$id: $zh")
         }
+    }
+
+    private fun resetEmbeddedStateLocked(clearQueue: Boolean) {
+        latestEmbeddedReqId++
+        lastEmbeddedSourceText = ""
+        embeddedCueActive = false
+        embeddedZhDisplayed = false
+        embeddedEnFallbackJob?.cancel()
+        embeddedEnFallbackJob = null
+        embeddedClearHoldJob?.cancel()
+        embeddedClearHoldJob = null
+        if (clearQueue) embeddedTranslator.clear()
     }
 
     private fun configureEmbeddedTranslation(enable: Boolean) {
@@ -422,10 +453,10 @@ class PlayerEngine(private val context: Context) {
         _embeddedTranslateEnabledFlow.value = enable
         embeddedTranslator.configure(enable)
         if (!enable || changed) {
-            latestEmbeddedReqId++
-            lastEmbeddedSourceText = ""
-            lastEmbeddedRenderedText = ""
-            _embeddedSubtitleText.value = ""
+            synchronized(embeddedLock) {
+                resetEmbeddedStateLocked(clearQueue = true)
+                _embeddedSubtitleText.value = ""
+            }
         }
         if (changed) Log.i(TAG, "内置字幕翻译开关 -> $enable")
     }
@@ -436,21 +467,63 @@ class PlayerEngine(private val context: Context) {
             val text = cueGroup.cues.mapNotNull { it.text?.toString()?.trim() }
                 .filter { it.isNotEmpty() }
                 .joinToString("\n")
-            if (text.isBlank()) {
-                latestEmbeddedReqId++
-                lastEmbeddedSourceText = ""
-                lastEmbeddedRenderedText = ""
+            synchronized(embeddedLock) {
+                if (text.isBlank()) {
+                    // 流内字幕到点：若中文刚上屏不足 2 秒，延迟清到满 2 秒（下一句新字幕来则立即取消）
+                    embeddedCueActive = false
+                    embeddedEnFallbackJob?.cancel()
+                    embeddedEnFallbackJob = null
+                    embeddedClearHoldJob?.cancel()
+                    embeddedClearHoldJob = null
+                    val remainMs = EMBEDDED_MIN_ZH_HOLD_MS -
+                        (android.os.SystemClock.elapsedRealtime() - embeddedZhShownAtMs)
+                    if (embeddedZhDisplayed && remainMs > 0L) {
+                        val heldId = latestEmbeddedReqId
+                        embeddedClearHoldJob = scope.launch {
+                            delay(remainMs)
+                            synchronized(embeddedLock) {
+                                if (!embeddedCueActive && heldId == latestEmbeddedReqId) {
+                                    latestEmbeddedReqId++
+                                    lastEmbeddedSourceText = ""
+                                    _embeddedSubtitleText.value = ""
+                                }
+                            }
+                        }
+                    } else {
+                        resetEmbeddedStateLocked(clearQueue = true)
+                        _embeddedSubtitleText.value = ""
+                    }
+                    return
+                }
+                // 新句到来：取消上一句的延迟清除，立刻切新句
+                embeddedClearHoldJob?.cancel()
+                embeddedClearHoldJob = null
+                if (embeddedCueActive && text == lastEmbeddedSourceText) return
+                embeddedCueActive = true
+                lastEmbeddedSourceText = text
+                embeddedZhDisplayed = false
+                val id = ++latestEmbeddedReqId
+                embeddedEnFallbackJob?.cancel()
+                embeddedEnFallbackJob = null
+                // 纯音符/纯标点等非文字 cue：直接原样显示，不送翻译
+                if (text.none { it.isLetter() }) {
+                    _embeddedSubtitleText.value = text
+                    return
+                }
+                // 默认不先亮英文，等译文直接亮中文；超过 1.2s 未回则补英文兜底
                 _embeddedSubtitleText.value = ""
-                return
+                embeddedEnFallbackJob = scope.launch {
+                    delay(EMBEDDED_EN_FALLBACK_DELAY_MS)
+                    synchronized(embeddedLock) {
+                        if (embeddedTranslateEnabled && embeddedCueActive &&
+                            id == latestEmbeddedReqId && !embeddedZhDisplayed
+                        ) {
+                            _embeddedSubtitleText.value = text
+                        }
+                    }
+                }
+                embeddedTranslator.submit(id, text)
             }
-            // 同一句重复回调（onCues 会随刷新多次触发）：译文已上屏或原文正在翻，都不要重发
-            if (text == lastEmbeddedSourceText) return
-            lastEmbeddedSourceText = text
-            val id = ++latestEmbeddedReqId
-            if (text == lastEmbeddedRenderedText) return
-            // 新句子：先显示英文保证及时性，译文回来由回调替换为中文
-            _embeddedSubtitleText.value = text
-            embeddedTranslator.submit(id, text)
         }
     }
 
@@ -846,7 +919,12 @@ class PlayerEngine(private val context: Context) {
     /** 统一设置主 player 引用：同步给诊断中心，便于 HUD 读取 DecoderCounters */
     private fun setPlayerRef(exo: ExoPlayer?) {
         if (_playerRef.value === exo) return
+        _playerRef.value?.removeListener(embeddedSubtitleListener)
         _playerRef.value = exo
+        synchronized(embeddedLock) {
+            resetEmbeddedStateLocked(clearQueue = true)
+            _embeddedSubtitleText.value = ""
+        }
         DebugDiagnostics.attachPlayer(exo)
         // 实时字幕：只让当前主 player 的 PCM 进入识别队列
         PcmTapBus.setOwner(exo)

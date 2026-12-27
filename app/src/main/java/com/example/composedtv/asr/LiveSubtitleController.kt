@@ -36,7 +36,24 @@ class LiveSubtitleController(context: Context) {
     private var enabled = false
     private var mode = AsrEngineMode.AUTO
     /** final 英文句异步翻译为中文（独立协程，不阻塞 ASR 喂 PCM） */
-    private val translator = SubtitleTranslator(::onTranslationResult)
+    private val translator = SubtitleTranslator(onResult = ::onTranslationResult)
+
+    /** partial 增量翻译：单槽位只留最新一条，超时更短，绝不与 final 抢队列 */
+    private val partialTranslator = SubtitleTranslator(
+        queueCapacity = 1,
+        requestTimeoutMs = PARTIAL_REQUEST_TIMEOUT_MS,
+        maxQueueAgeMs = 6_000L,
+        onResult = ::onPartialTranslationResult
+    )
+    private val partialLock = Any()
+    private var partialThrottleJob: Job? = null
+
+    @Volatile
+    private var latestPartialReqId = 0L
+    private var lastPartialSubmitAtMs = 0L
+    private var lastPartialSubmittedWords = 0
+    private var lastPartialSubmittedText = ""
+    private var latestRawPartial = ""
     /** 用户设置里的翻译开关；与识别启用状态一起决定 translator 是否受理 */
     private var wantTranslation = false
     private var cueSeq = 0L
@@ -121,8 +138,10 @@ class LiveSubtitleController(context: Context) {
         val changed = wantTranslation != enabled
         wantTranslation = enabled
         translator.configure(enabled && this.enabled)
+        partialTranslator.configure(enabled && this.enabled)
+        if (!enabled) resetPartialIncremental(clearUi = false)
         if (changed) {
-            _ui.update { it.copy(translateEnabled = enabled) }
+            _ui.update { it.copy(translateEnabled = enabled, incrementalZh = if (enabled) it.incrementalZh else "") }
         }
     }
 
@@ -132,6 +151,7 @@ class LiveSubtitleController(context: Context) {
         this.enabled = enabled
         this.mode = mode
         translator.configure(wantTranslation && enabled)
+        partialTranslator.configure(wantTranslation && enabled)
         if (!changed) {
             refreshModelReady()
             return
@@ -159,6 +179,7 @@ class LiveSubtitleController(context: Context) {
             // 切台时引擎被保留，但消费者协程在上次 onPlaybackStopped 里被取消，必须重启
             if (consumerJob?.isActive != true) startConsumer()
             segmentStartMs = -1L
+            resetPartialIncremental(clearUi = false)
             _ui.update {
                 it.copy(
                     active = true,
@@ -166,7 +187,8 @@ class LiveSubtitleController(context: Context) {
                     lines = emptyList(),
                     partial = "",
                     cues = emptyList(),
-                    asrLagMs = 0L
+                    asrLagMs = 0L,
+                    incrementalZh = ""
                 )
             }
         } else if (startJob?.isActive != true) {
@@ -185,6 +207,7 @@ class LiveSubtitleController(context: Context) {
         partialClearJob = null
         lastPartialAtMs = 0L
         translator.clear()
+        resetPartialIncremental(clearUi = false)
         try {
             engine?.reset()
         } catch (_: Throwable) {
@@ -198,6 +221,7 @@ class LiveSubtitleController(context: Context) {
                 lines = emptyList(),
                 cues = emptyList(),
                 asrLagMs = 0L,
+                incrementalZh = "",
                 statusText = if (enabled) "将在播放开始后启用" else "实时字幕已关闭"
             )
         }
@@ -256,6 +280,7 @@ class LiveSubtitleController(context: Context) {
     fun release() {
         stopInternal()
         translator.release()
+        partialTranslator.release()
         scope.cancel()
     }
 
@@ -444,8 +469,10 @@ class LiveSubtitleController(context: Context) {
             clearJob = null
             partialClearJob?.cancel()
             partialClearJob = null
-            lastFinal = cleanFinal
-            val wrapped = wrapLines(cleanFinal)
+        lastFinal = cleanFinal
+        // final 到来：作废所有在途/待发的增量 partial 翻译，切回 activeCue 定稿流程
+        resetPartialIncremental(clearUi = false)
+        val wrapped = wrapLines(cleanFinal)
             val now = mediaNow()
             val cueId = ++cueSeq
             lastLineCueId = cueId
@@ -469,12 +496,15 @@ class LiveSubtitleController(context: Context) {
                         lines = wrapped,
                         partial = "",
                         cues = (kept + cue).takeLast(CUE_MAX),
-                        asrLagMs = lagMs
+                        asrLagMs = lagMs,
+                        incrementalZh = ""
                     )
                 }
             } else {
                 // 拿不到播放位置（还没起播）：退化成「无时间轴」模式，仍按老逻辑显示
-                _ui.update { current -> current.copy(lines = wrapped, partial = "", asrLagMs = lagMs) }
+                _ui.update {
+                    current -> current.copy(lines = wrapped, partial = "", asrLagMs = lagMs, incrementalZh = "")
+                }
             }
             // 英文立即上屏，翻译在独立协程里异步进行；失败保持英文，不影响识别吞吐
             translator.submit(cueId, cleanFinal)
@@ -491,6 +521,7 @@ class LiveSubtitleController(context: Context) {
             if (wrapped.isEmpty()) return
             if (segmentStartMs <= 0L) segmentStartMs = mediaNow()
             val text = wrapped.joinToString("\n")
+            if (wantTranslation) onPartialForTranslation(stripOverlap(cleanPartial))
             val textChanged = _ui.value.partial != text
             _ui.update { current ->
                 if (current.partial == text && current.asrLagMs == lagMs) current
@@ -560,6 +591,78 @@ class LiveSubtitleController(context: Context) {
         android.util.Log.i("SubtitleTranslator", "译文已写入 id=$id cueFound=${_ui.value.cues.any { it.id == id && it.translated }}")
     }
 
+    /**
+     * 方案 A：partial 增量翻译节流。
+     * 规则：至少 PARTIAL_MIN_WORDS 个词；距上次发送 ≥PARTIAL_MIN_INTERVAL_MS 且新增 ≥3 词时立即发；
+     * 否则挂一个节流任务兜底发送（覆盖说话中间停顿、final 迟迟不来的尾巴）。
+     */
+    private fun onPartialForTranslation(raw: String) {
+        val clean = raw.replace('\n', ' ').trim()
+        if (clean.isBlank()) return
+        synchronized(partialLock) {
+            latestRawPartial = clean
+            val now = android.os.SystemClock.elapsedRealtime()
+            val words = clean.split(' ').count { it.isNotBlank() }
+            val sinceLast = now - lastPartialSubmitAtMs
+            val newWords = words - lastPartialSubmittedWords
+            val shouldNow = words >= PARTIAL_MIN_WORDS &&
+                clean != lastPartialSubmittedText &&
+                ((sinceLast >= PARTIAL_MIN_INTERVAL_MS && newWords >= 3) || sinceLast >= 2_000L)
+            partialThrottleJob?.cancel()
+            partialThrottleJob = null
+            if (shouldNow) {
+                submitPartialNowLocked(clean, now)
+            } else if (clean != lastPartialSubmittedText) {
+                val wait = (PARTIAL_MIN_INTERVAL_MS - sinceLast).coerceAtLeast(PARTIAL_TAIL_DELAY_MS)
+                partialThrottleJob = scope.launch {
+                    delay(wait)
+                    synchronized(partialLock) {
+                        if (!enabled || !wantTranslation) return@launch
+                        val cur = latestRawPartial
+                        if (cur.isBlank() || cur == lastPartialSubmittedText) return@launch
+                        val curWords = cur.split(' ').count { it.isNotBlank() }
+                        if (curWords < PARTIAL_MIN_WORDS) return@launch
+                        submitPartialNowLocked(cur, android.os.SystemClock.elapsedRealtime())
+                    }
+                }
+            }
+        }
+    }
+
+    private fun submitPartialNowLocked(text: String, now: Long) {
+        lastPartialSubmitAtMs = now
+        lastPartialSubmittedText = text
+        lastPartialSubmittedWords = text.split(' ').count { it.isNotBlank() }
+        val id = ++latestPartialReqId
+        partialTranslator.submit(id, text)
+    }
+
+    private fun onPartialTranslationResult(id: Long, zh: String) {
+        if (!enabled || !wantTranslation) return
+        synchronized(partialLock) {
+            if (id != latestPartialReqId) return
+        }
+        if (zh.isBlank()) return
+        val zhText = wrapLines(zh, maxChars = 28).joinToString("\n")
+        if (zhText.isBlank()) return
+        Log.i("SubtitleTranslator", "增量中文上屏 id=$id: $zhText")
+        _ui.update { it.copy(incrementalZh = zhText) }
+    }
+
+    private fun resetPartialIncremental(clearUi: Boolean) {
+        synchronized(partialLock) {
+            partialThrottleJob?.cancel()
+            partialThrottleJob = null
+            latestPartialReqId++
+            lastPartialSubmitAtMs = 0L
+            lastPartialSubmittedWords = 0
+            lastPartialSubmittedText = ""
+            latestRawPartial = ""
+        }
+        partialTranslator.clear()
+        if (clearUi) _ui.update { it.copy(incrementalZh = "") }
+    }
+
     /** Vosk 的 partial 常把上一句结尾重复一遍，这里把重复的开头部分剪掉 */
     private fun stripOverlap(partial: String): String {
         val fw = lastFinal.split(' ').filter { it.isNotBlank() }
@@ -618,6 +721,7 @@ class LiveSubtitleController(context: Context) {
         partialClearJob = null
         lastPartialAtMs = 0L
         translator.clear()
+        resetPartialIncremental(clearUi = true)
         PcmTapBus.stopCapture()
         val consumer = consumerJob
         consumerJob = null
@@ -673,6 +777,11 @@ class LiveSubtitleController(context: Context) {
         private const val CUE_HOLD_MS = 1_500L
         /** 翻译模式下已确认句/中文句的停留时长：足够覆盖译文延迟与中文阅读时间 */
         private const val ZH_CUE_HOLD_MS = 4_000L
+        /** 增量 partial 翻译节流：最少词数 / 最小发送间隔 / 尾巴兜底延迟 / 单次请求超时 */
+        private const val PARTIAL_MIN_WORDS = 4
+        private const val PARTIAL_MIN_INTERVAL_MS = 850L
+        private const val PARTIAL_TAIL_DELAY_MS = 650L
+        private const val PARTIAL_REQUEST_TIMEOUT_MS = 1_300L
 
         /** 时间轴最多回看多久的 cue（超出直接丢，避免列表无限增长） */
         private const val CUE_KEEP_MS = 30_000L

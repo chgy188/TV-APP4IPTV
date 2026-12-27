@@ -88,8 +88,10 @@ data class LiveSubtitleUi(
     val cues: List<SubtitleCue> = emptyList(),
     /** ASR 相对播放位置的滞后（毫秒，诊断用；负数/0 表示未知） */
     val asrLagMs: Long = 0L,
-    /** 翻译模式：开启时优先展示已确认句（译文返回后原地变中文），不被英文 partial 遮挡 */
+    /** 翻译模式：开启时优先展示增量中文/已确认译文，不被英文 partial 遮挡 */
     val translateEnabled: Boolean = false,
+    /** 增量 partial 翻译得到的当前句中文（节流重翻，非空时优先于 partial/activeCue 显示） */
+    val incrementalZh: String = "",
     /** 状态提示（准备中 / 已启用 / 错误） */
     val statusText: String = "",
     val error: String? = null
