@@ -117,6 +117,7 @@ import com.example.composedtv.player.PlaylistItem
 import com.example.composedtv.ui.components.SettingsDrawer
 import com.example.composedtv.ui.components.SidePanel
 import com.example.composedtv.ui.components.LiveSubtitleOverlay
+import com.example.composedtv.ui.components.SubtitleBar
 import com.example.composedtv.ui.components.PetalSpinner
 import com.example.composedtv.ui.components.ambientGradientBackdrop
 import androidx.compose.animation.AnimatedVisibility
@@ -195,8 +196,15 @@ fun PlayerScreen(
     // 诊断中心初始化（无 ADB 环境下采集播放指标：解码器 / 丢帧 / Surface 注入等）
     LaunchedEffect(Unit) { DebugDiagnostics.init(context) }
 
-    // 创建 PlayerEngine（随 Composable 生命周期管理）
-    val engine = remember { PlayerEngine(context) }
+    // 创建 PlayerEngine（随 Composable 生命周期管理）；注入窗口切台回调，
+    // 使切台到 ±3 条窗口边缘时由 VM 按完整源滑动窗口，不再在窗口内回绕跳回上面频道
+    val engine = remember(vm) {
+        PlayerEngine(context).apply {
+            playlistWindowProvider = { currentInWindowIndex, direction ->
+                vm.slidePlaylistWindow(currentInWindowIndex, direction)
+            }
+        }
+    }
     val playerState by engine.stateFlow.collectAsState()
     // 首帧是否已出画：决定是否显示渐变占位蒙版（取代起播黑屏）
     val firstFrameRendered by engine.firstFrameFlow.collectAsState()
@@ -499,7 +507,7 @@ fun PlayerScreen(
                     }
                 } else {
                     // 播放中未聚焦控制条：OK 暂停播放并弹出节目单，不弹控制条
-                    engine.pauseIfNotLive()
+                    engine.pauseForPanel()
                     vodControlsVisible = false
                     vodButtonFocusIndex = null
                     val cur = engine.run { getCurrentPlaylist().getOrNull(getCurrentIndex()) }
@@ -522,13 +530,13 @@ fun PlayerScreen(
     // 焦点管理：确保播放器容器持有焦点，遥控器按键才能被正确接收
     val focusRequester = remember { FocusRequester() }
 
-    // 侧边栏打开时暂停播放，关闭时恢复（仅对点播/非直播内容生效，直播不暂停）
+    // 确认键弹出节目单时暂停播放（直播与点播一致），退出节目单自动继续播放
     LaunchedEffect(uiState.sidePanelVisible) {
         if (uiState.initialChannelLoaded) {
             if (uiState.sidePanelVisible) {
-                engine.pauseIfNotLive()
+                engine.pauseForPanel()
             } else {
-                engine.resumeIfPaused()
+                engine.resumeFromPanel()
             }
         }
     }
@@ -551,6 +559,8 @@ fun PlayerScreen(
         if (externalUri != null && externalStarted) {
             val name = externalChosenName ?: resolveDisplayName(context, externalUri)
             engine.setPreferredTextLanguages(listOf("zh", "en"))
+            // 外部单文件播放：断开直播频道滑窗回调，避免上下键误切到直播列表
+            engine.playlistWindowProvider = null
             engine.setPlaylist(
                 listOf(PlaylistItem(name = name, url = externalUri.toString(), country = "", forceDirect = true)),
                 0
@@ -1105,37 +1115,19 @@ fun PlayerScreen(
             )
         }
 
-        // 实时英文字幕悬浮层：仅当字幕来源选「实时识别」时才有内容
+        // 实时识别字幕 / 应用层在线字幕复用 ExoPlayer 原生 SubtitleView 渲染，
+        // 与流内嵌字幕轨同字体、同字号、同白字黑边、同位置；仅点播控制条展开时抬升
+        val subtitleBottomPadding = if (isVod && vodControlsVisible) 118.dp else 0.dp
         // positionMs 用于时间轴对齐（按播放位置挑字幕，而不是追着识别结果滚动）
         LiveSubtitleOverlay(
             ui = liveSubtitleUi,
             positionMs = subtitleClockMs,
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = if (isVod && vodControlsVisible) 118.dp else 42.dp)
+            bottomPadding = subtitleBottomPadding
         )
 
         // 应用层在线中文字幕（低内存盒安全链路：不碰解码器，纯 UI 渲染）
         if (onlineSubtitleText.isNotBlank() && overlaySubtitleAllowed && !liveSubtitleUi.enabled) {
-            Surface(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth(0.94f)
-                    .padding(bottom = if (isVod && vodControlsVisible) 118.dp else 42.dp),
-                color = Color.Black.copy(alpha = 0.86f),
-                shape = RoundedCornerShape(8.dp)
-            ) {
-                Text(
-                    text = onlineSubtitleText,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 10.dp),
-                    color = Color.White,
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Bold,
-                    textAlign = TextAlign.Center
-                )
-            }
+            SubtitleBar(onlineSubtitleText, subtitleBottomPadding)
         }
 
         // 右侧配置抽屉（MENU 键唤出）：调整播放参数

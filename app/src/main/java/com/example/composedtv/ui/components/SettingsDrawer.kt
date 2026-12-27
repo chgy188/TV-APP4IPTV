@@ -128,6 +128,15 @@ fun SettingsDrawer(
         asrStatusText, asrModelReady, asrDownloading, asrDownloadPercent, asrModelApproxMb
     ) {
         listOfNotNull(
+            // 字幕来源置于首项：打开设置抽屉默认聚焦，方便快速切换自动/内置/实时/关闭
+            SettingGroupDef(
+                title = "字幕来源",
+                options = PlaybackSettingOptions.subtitleSourceOptions.map { (source, label) ->
+                    label to { onSubtitleSourceChange(source) }
+                },
+                selectedIndex = PlaybackSettingOptions.subtitleSourceOptions
+                    .indexOfFirst { it.first == settings.subtitleSource }.coerceAtLeast(0)
+            ),
             // 游客没有收藏，首播固定为「上次退出频道」，无需该分组
             if (isGuest) null else SettingGroupDef(
                 title = "首播频道",
@@ -178,14 +187,6 @@ fun SettingsDrawer(
                     .indexOfFirst { it.first == settings.autoAvSync }.coerceAtLeast(0)
             ),
             SettingGroupDef(
-                title = "字幕来源",
-                options = PlaybackSettingOptions.subtitleSourceOptions.map { (source, label) ->
-                    label to { onSubtitleSourceChange(source) }
-                },
-                selectedIndex = PlaybackSettingOptions.subtitleSourceOptions
-                    .indexOfFirst { it.first == settings.subtitleSource }.coerceAtLeast(0)
-            ),
-            SettingGroupDef(
                 title = "在线中文字幕",
                 note = "点播自动加载中文字幕；低内存盒子走安全链路（备播注入/界面叠加，不重建解码器）",
                 options = PlaybackSettingOptions.onlineSubtitleOptions.map { (mode, label) ->
@@ -195,8 +196,10 @@ fun SettingsDrawer(
                     .indexOfFirst { it.first == OnlineSubtitleSettingMode.fromValue(settings.onlineSubtitleMode) }
                     .coerceAtLeast(0)
             ),
-            // 只有选「实时识别字幕」时才需要模型和引擎，避免菜单里堆无关项
-            if (settings.subtitleSource == SubtitleSource.LIVE) SettingGroupDef(
+            // 选「实时识别」或「自动」（无内置字幕时会自动回退实时识别）时才展示模型与引擎
+            if (settings.subtitleSource == SubtitleSource.LIVE ||
+                settings.subtitleSource == SubtitleSource.AUTO
+            ) SettingGroupDef(
                 title = "字幕模型",
                 options = listOf(
                     (when {
@@ -211,7 +214,9 @@ fun SettingsDrawer(
                 note = if (asrStatusText.isNotBlank()) asrStatusText
                 else "约 $asrModelApproxMb MB · 需联网下载"
             ) else null,
-            if (settings.subtitleSource == SubtitleSource.LIVE) SettingGroupDef(
+            if (settings.subtitleSource == SubtitleSource.LIVE ||
+                settings.subtitleSource == SubtitleSource.AUTO
+            ) SettingGroupDef(
                 title = "字幕引擎",
                 options = PlaybackSettingOptions.asrEngineOptions.map { (mode, label) ->
                     label to { onAsrEngineChange(mode) }

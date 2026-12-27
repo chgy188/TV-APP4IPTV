@@ -246,6 +246,12 @@ class PlayerEngine(private val context: Context) {
         private const val BLW_THROTTLE_MS = 3_000L             // 两次重建解码器最小间隔，避免高频重建
         private const val BLW_WINDOW_MS = 30_000L              // 滑窗计数窗口
         private const val BLW_MAX_PER_WINDOW = 4               // 窗口内超过该次数 → 升级降码率 / 停自动恢复
+        // 播放期断流（静默无数据）自动重载参数
+        private const val RUNTIME_STALL_SEC = 15               // 连续无数据且缓冲/位置不前进达到该秒数 → 自动原地重载
+        private const val RUNTIME_STALL_GRACE_MS = 8_000L      // 起播/重载后宽限期，避免正常缓冲误判
+        private const val RUNTIME_STALL_COOLDOWN_MS = 20_000L  // 两次自动重载最小间隔
+        private const val RUNTIME_STALL_MAX_AUTO = 2           // 单频道自动重载上限，防止反复重建解码器
+        private const val RELOAD_REASON_RUNTIME_STALL = "runtime-stall"
 
         // 判定为"国内"的渠道：完全不走代理（CN=中国, SK=韩国, MO/MACAU/澳门）
         private val DOMESTIC_COUNTRIES = setOf("CN", "SK", "MO", "MACAU", "澳门")
@@ -380,8 +386,7 @@ class PlayerEngine(private val context: Context) {
 
     /** 重算叠加字幕闸门；不允许时立刻撤下叠加层并作废预取，避免"关了还在显示" */
     private fun refreshOverlayGate() {
-        val allow = subtitleSource == com.example.composedtv.viewmodel.SubtitleSource.EMBEDDED &&
-            onlineSubtitleMode != OnlineSubtitleMode.OFF
+        val allow = embeddedSourceActive && onlineSubtitleMode != OnlineSubtitleMode.OFF
         _overlayGate.value = allow
         if (!allow) {
             overlaySubtitle.clear()
@@ -490,32 +495,77 @@ class PlayerEngine(private val context: Context) {
                 scheduleOnlineSubtitleForCurrentContent()
             }
         }
-        // 实时英文字幕：开关 / 引擎选择即时生效（播放中切换会自动重启识别）
-        liveSubtitleController.configure(s.liveSubtitleEnabled, s.asrEngineMode)
-        // 字幕来源三选一：内置 / 实时识别 / 关闭，互斥，避免同屏两套字幕
+        asrEngineMode = s.asrEngineMode
+        // 字幕来源四选一：自动 / 内置 / 实时识别 / 关闭，互斥，避免同屏两套字幕
         // 字幕来源只在真的变化时下发：运行中重复下发同一个值会触发解码器重配（见 applySubtitleSourceTo 注释）
         if (s.subtitleSource != lastSubtitleSourceSetting) {
             lastSubtitleSourceSetting = s.subtitleSource
             applySubtitleSource(s.subtitleSource)
         }
+        // 实时英文字幕：开关 / 引擎选择即时生效（播放中切换会自动重启识别）。
+        // AUTO 模式只有在「当前频道确认没有内置字幕轨」时才启用实时识别（见 subtitleAvailabilityListener）。
+        liveSubtitleController.configure(
+            s.liveSubtitleEnabled || (s.subtitleSource == com.example.composedtv.viewmodel.SubtitleSource.AUTO && autoLiveFallback),
+            s.asrEngineMode
+        )
         DebugDiagnostics.setEnv(isLegacyDevice(), s.rendererMode.name)
         Log.d(TAG, "applyPlaybackSettings: direct=${directTimeoutMs} proxy=${proxyTimeoutMs} legacy=${isLegacyDevice()}")
     }
 
     /** 当前字幕来源（新建 / 胜出的 player 都要按它设置文字轨开关） */
     private var subtitleSource: com.example.composedtv.viewmodel.SubtitleSource =
-        com.example.composedtv.viewmodel.SubtitleSource.EMBEDDED
+        com.example.composedtv.viewmodel.SubtitleSource.AUTO
+
+    /** 「内置字幕」链路是否启用：EMBEDDED 与 AUTO 都保留 text 轨 / 在线中文字幕 */
+    private val embeddedSourceActive: Boolean
+        get() = subtitleSource == com.example.composedtv.viewmodel.SubtitleSource.EMBEDDED ||
+            subtitleSource == com.example.composedtv.viewmodel.SubtitleSource.AUTO
 
     /** 上次真正下发过的字幕来源，用于避免重复设置（重复设置会触发 MTK 解码器重配） */
     private var lastSubtitleSourceSetting: com.example.composedtv.viewmodel.SubtitleSource? = null
 
+    /** AUTO 模式下：当前频道确认没有内置字幕轨而自动回退到实时识别 */
+    private var autoLiveFallback = false
+
+    /** 当前 ASR 引擎选择，供轨道变化触发 AUTO 回退时下发 */
+    private var asrEngineMode: com.example.composedtv.asr.AsrEngineMode =
+        com.example.composedtv.asr.AsrEngineMode.AUTO
+
     /** 「该频道没有内置字幕」只提示一次，避免每次轨道刷新都弹 */
     private var embeddedHintShownFor: String? = null
 
+    /**
+     * 根据轨道情况决定 AUTO 模式下是否启用实时识别。
+     * 只在音视频轨已就绪（媒体已加载）后才判定「无内置字幕」，避免 prepare 前空轨道瞬时误开识别。
+     */
+    private fun syncAutoLiveFallback(hasTextTrack: Boolean, mediaReady: Boolean) {
+        val want = subtitleSource == com.example.composedtv.viewmodel.SubtitleSource.AUTO &&
+            mediaReady && !hasTextTrack
+        if (want == autoLiveFallback) return
+        autoLiveFallback = want
+        Log.d(TAG, "字幕来源=自动：${if (want) "无内置字幕轨，启用实时识别" else "有内置字幕轨，停掉实时识别"}")
+        liveSubtitleController.configure(
+            subtitleSource == com.example.composedtv.viewmodel.SubtitleSource.LIVE || want,
+            asrEngineMode
+        )
+    }
+
     private val subtitleAvailabilityListener = object : Player.Listener {
         override fun onTracksChanged(tracks: Tracks) {
+            val hasText = tracks.containsType(C.TRACK_TYPE_TEXT)
+            val mediaReady = tracks.containsType(C.TRACK_TYPE_VIDEO) ||
+                tracks.containsType(C.TRACK_TYPE_AUDIO)
+            if (subtitleSource == com.example.composedtv.viewmodel.SubtitleSource.AUTO) {
+                syncAutoLiveFallback(hasText, mediaReady)
+                if (hasText) return
+                val key = currentPlayingUrl ?: return
+                if (embeddedHintShownFor == key) return
+                embeddedHintShownFor = key
+                if (mediaReady) showHint("本频道无内置字幕，已自动启用实时识别")
+                return
+            }
             if (subtitleSource != com.example.composedtv.viewmodel.SubtitleSource.EMBEDDED) return
-            if (tracks.containsType(C.TRACK_TYPE_TEXT)) return
+            if (hasText) return
             val key = currentPlayingUrl ?: return
             if (embeddedHintShownFor == key) return
             embeddedHintShownFor = key
@@ -525,14 +575,15 @@ class PlayerEngine(private val context: Context) {
 
     /**
      * 把字幕来源落到播放器：
+     * - AUTO：打开内嵌 text 轨优先，无轨时由 [subtitleAvailabilityListener] 自动启用实时识别
      * - LIVE：关掉内嵌 text 轨，只留实时识别字幕（否则 PlayerView 会同时渲染两套）
      * - EMBEDDED：打开内嵌 text 轨，尽量选中英文字幕，同时停掉实时识别
      * - OFF：两套都关
      */
     private fun applySubtitleSource(source: com.example.composedtv.viewmodel.SubtitleSource) {
         subtitleSource = source
-        // 选「实时识别 / 关闭」时不再触发点播的自动外挂字幕，避免又叠一层；选回内置时恢复原有自动逻辑
-        if (source != com.example.composedtv.viewmodel.SubtitleSource.EMBEDDED) {
+        // 选「实时识别 / 关闭」时不再触发点播的自动外挂字幕，避免又叠一层；选回内置/自动时恢复原有自动逻辑
+        if (!embeddedSourceActive) {
             autoSubtitleEnabled = false
             autoSubtitleJob?.cancel()
             autoSubtitleJob = null
@@ -540,6 +591,17 @@ class PlayerEngine(private val context: Context) {
             autoSubtitleEnabled = true
         }
         applySubtitleSourceTo(player)
+        if (source == com.example.composedtv.viewmodel.SubtitleSource.AUTO) {
+            // 切到「自动」时按当前已加载的轨道立即判定一次，无需等下一次轨道刷新
+            val exo = player
+            val tracks = exo?.currentTracks
+            val mediaReady = exo != null && exo.playbackState != Player.STATE_IDLE &&
+                (tracks?.containsType(C.TRACK_TYPE_VIDEO) == true ||
+                    tracks?.containsType(C.TRACK_TYPE_AUDIO) == true)
+            syncAutoLiveFallback(tracks?.containsType(C.TRACK_TYPE_TEXT) == true, mediaReady)
+        } else {
+            autoLiveFallback = false
+        }
         refreshOverlayGate()
     }
 
@@ -569,11 +631,11 @@ class PlayerEngine(private val context: Context) {
             Log.d(
                 TAG,
                 "低内存盒播放中跳过轨道参数下发（字幕走叠加层）wantDisabled=" +
-                    (subtitleSource != com.example.composedtv.viewmodel.SubtitleSource.EMBEDDED)
+                    (!embeddedSourceActive)
             )
             return
         }
-        val wantDisabled = subtitleSource != com.example.composedtv.viewmodel.SubtitleSource.EMBEDDED
+        val wantDisabled = !embeddedSourceActive
         val nowDisabled = exo.trackSelectionParameters.disabledTrackTypes
             .any { it == C.TRACK_TYPE_TEXT }
         if (wantDisabled == nowDisabled) {
@@ -590,7 +652,8 @@ class PlayerEngine(private val context: Context) {
             com.example.composedtv.viewmodel.SubtitleSource.OFF -> {
                 params.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
             }
-            com.example.composedtv.viewmodel.SubtitleSource.EMBEDDED -> {
+            com.example.composedtv.viewmodel.SubtitleSource.EMBEDDED,
+            com.example.composedtv.viewmodel.SubtitleSource.AUTO -> {
                 params.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
             }
         }
@@ -895,6 +958,25 @@ class PlayerEngine(private val context: Context) {
     private val PATCH_STALL_FAIL_SEC = 45
     /** 本轮是否已做过「禁用补丁重载」；每轮只做一次，防止极端情况下反复重载 */
     private var patchBypassTried = false
+    /** 播放期连续「零数据 + 缓冲/位置不前进」的秒数 */
+    private var runtimeStallSeconds = 0
+    /** 播放期断流观察起点(ms)：起播/重载后 [RUNTIME_STALL_GRACE_MS] 内不判定 */
+    private var runtimeStallWatchStartMs = 0L
+    /** 上次采样的播放位置(ms)，用于判断画面是否推进 */
+    private var lastRuntimeStallPosMs = -1L
+    /** 单频道播放期断流自动重载累计次数 */
+    private var runtimeStallAutoCount = 0
+    /** 上次播放期断流自动重载时间(ms) */
+    private var lastRuntimeStallReloadMs = 0L
+    /** 断流自动重载已达上限的提示是否已弹过（每频道只提示一次） */
+    private var runtimeStallLimitHintShown = false
+
+    /** 换台 / 手动重载 / 非断流重载时重置播放期断流自动恢复计数 */
+    private fun resetRuntimeStallAutoCount() {
+        runtimeStallAutoCount = 0
+        lastRuntimeStallReloadMs = 0L
+        runtimeStallLimitHintShown = false
+    }
     /** 本轮起播出现的明确错误（onPlayerError 的错误码 + 中文含义）；超时 / 无数据不算不可达 */
     private var lastPlayerErrorMessage: String? = null
     /** 点播「仍在缓冲」提示只弹一次，避免反复打扰 */
@@ -1069,7 +1151,7 @@ class PlayerEngine(private val context: Context) {
             withContext(Dispatchers.Main) {
                 if (_playerRef.value !== exo || currentPlayingUrl != contentKey || isLiveStream) return@withContext
                 // 字幕来源选了「关闭/实时识别」时绝不挂叠加字幕（否则会出现"设置里关了仍在显示"）
-                if (subtitleSource != com.example.composedtv.viewmodel.SubtitleSource.EMBEDDED) return@withContext
+                if (!embeddedSourceActive) return@withContext
                 if (lowMemBox) {
                     if (overlaySubtitle.load(file, contentKey)) {
                         pendingSubtitleFile = file
@@ -1144,8 +1226,8 @@ class PlayerEngine(private val context: Context) {
                         showHint(hint ?: "未找到在线中文字幕")
                         return@withContext
                     }
-                    if (subtitleSource != com.example.composedtv.viewmodel.SubtitleSource.EMBEDDED) {
-                        showHint("字幕来源为「关闭」，已忽略在线字幕")
+                    if (!embeddedSourceActive) {
+                        showHint("字幕来源为「实时识别/关闭」，已忽略在线字幕")
                         return@withContext
                     }
                     if (lowMemBox) {
@@ -1345,6 +1427,7 @@ class PlayerEngine(private val context: Context) {
 
     /** 设置播放列表并播放指定 index */
     fun setPlaylist(items: List<PlaylistItem>, startIndex: Int = 0) {
+        resetRuntimeStallAutoCount()
         playlist = items
         currentIndex = startIndex.coerceIn(0, (items.size - 1).coerceAtLeast(0))
         consecutiveErrors = 0
@@ -1429,8 +1512,8 @@ class PlayerEngine(private val context: Context) {
             )
             scheduleInfoHide()
         } else {
-            // 重载同一频道：只更新加载态，不动信息条显隐
-            updateState(isLoading = true, error = null)
+            // 重载同一频道：只更新加载态，不动信息条显隐（窗口滑动时同步列表长度）
+            updateState(isLoading = true, error = null, playlistSize = playlist.size)
         }
         // 手动重载同一内容：若字幕尚未落地，重新预取一轮（缓存命中则瞬时）
         if (!isLiveStream && onlineSubtitleMode == OnlineSubtitleMode.AUTO && pendingSubtitleFile == null) {
@@ -1468,9 +1551,28 @@ class PlayerEngine(private val context: Context) {
         }
     }
 
+    /**
+     * 窗口切台回调：当 playNext/playPrev 即将越过 ±3 条窗口边界时调用，
+     * 由 ViewModel 按完整频道源滑动窗口，返回「新窗口 + 目标频道在窗口内的索引」。
+     * 返回 null 表示已到完整列表首/尾或来源不可用，此时停在边界不回绕。
+     */
+    var playlistWindowProvider: ((currentInWindowIndex: Int, direction: Int) -> Pair<List<PlaylistItem>, Int>?)? = null
+
     fun playNext() {
         if (playlist.isEmpty()) return
-        currentIndex = (currentIndex + 1) % playlist.size
+        val nextIndex = currentIndex + 1
+        if (nextIndex < playlist.size) {
+            currentIndex = nextIndex
+        } else {
+            val slid = playlistWindowProvider?.invoke(currentIndex, +1)
+            if (slid == null) {
+                Log.d(TAG, "playNext: 已到频道列表末尾，停住不回绕")
+                return
+            }
+            playlist = slid.first
+            currentIndex = slid.second
+        }
+        resetRuntimeStallAutoCount()
         showInfoTransient()
         resetAvSyncForNewChannel()
         playCurrent()
@@ -1478,7 +1580,19 @@ class PlayerEngine(private val context: Context) {
 
     fun playPrev() {
         if (playlist.isEmpty()) return
-        currentIndex = (currentIndex - 1 + playlist.size) % playlist.size
+        val prevIndex = currentIndex - 1
+        if (prevIndex >= 0) {
+            currentIndex = prevIndex
+        } else {
+            val slid = playlistWindowProvider?.invoke(currentIndex, -1)
+            if (slid == null) {
+                Log.d(TAG, "playPrev: 已到频道列表开头，停住不回绕")
+                return
+            }
+            playlist = slid.first
+            currentIndex = slid.second
+        }
+        resetRuntimeStallAutoCount()
         showInfoTransient()
         resetAvSyncForNewChannel()
         playCurrent()
@@ -1501,6 +1615,7 @@ class PlayerEngine(private val context: Context) {
         val p = player ?: return
         p.playWhenReady = !p.playWhenReady
         _state.value = _state.value.copy(isPlaying = p.playWhenReady)
+        resetRuntimeStallAutoCount()
         showInfoTransient()
     }
 
@@ -1606,30 +1721,33 @@ class PlayerEngine(private val context: Context) {
         seekTo(p.currentPosition + deltaMs)
     }
 
-    /** 是否因为侧边栏打开而手动暂停（点播） */
+    /** 是否因为节目单（侧边栏）打开而暂停播放 */
     private var userPausedForPanel = false
 
-    /** 侧边栏打开时：非直播暂停播放，直播保持不变 */
-    fun pauseIfNotLive() {
-        if (isLiveStream) return
+    /** 节目单打开时暂停播放（直播/点播都暂停，避免只看列表还在出声） */
+    fun pauseForPanel() {
         val exo = _playerRef.value ?: return
-        if (exo.playWhenReady && exo.isPlaying) {
+        if (exo.playWhenReady) {
             exo.playWhenReady = false
             userPausedForPanel = true
-            Log.d(TAG, "侧边栏打开：暂停点播播放")
+            updateState(isPlaying = false)
+            Log.d(TAG, "节目单打开：暂停播放 isLive=$isLiveStream")
         }
     }
 
-    /** 侧边栏关闭时：恢复被暂停的点播播放 */
-    fun resumeIfPaused() {
-        if (isLiveStream) return
+    /** 节目单关闭时恢复被暂停的播放，并给断流看门狗一个重新观察的宽限窗口 */
+    fun resumeFromPanel() {
         if (!userPausedForPanel) return
         val exo = _playerRef.value ?: return
+        userPausedForPanel = false
         if (!exo.playWhenReady) {
             exo.playWhenReady = true
-            Log.d(TAG, "侧边栏关闭：恢复点播播放")
+            updateState(isPlaying = true)
+            Log.d(TAG, "节目单关闭：恢复播放 isLive=$isLiveStream")
         }
-        userPausedForPanel = false
+        runtimeStallWatchStartMs = System.currentTimeMillis()
+        runtimeStallSeconds = 0
+        lastRuntimeStallPosMs = -1L
     }
 
     /** 手动重载当前频道（用户按键触发） */
@@ -1639,6 +1757,7 @@ class PlayerEngine(private val context: Context) {
             showHint("暂无频道可重载")
             return
         }
+        resetRuntimeStallAutoCount()
         // 每次右键重载 toggle 直连/代理优先顺序，方便排查"哪条路径能播"。
         // 首次按为直连优先（与默认一致），再次按切到代理优先，如此交替。
         // 外部媒体（forceDirect）始终直连，不进入代理优先分支。
@@ -2348,6 +2467,9 @@ class PlayerEngine(private val context: Context) {
         val liveBaseline = MkvCuesPatchDataSource.liveBytes
         attemptStartedAt = System.currentTimeMillis()
         stallSeconds = 0
+        runtimeStallSeconds = 0
+        runtimeStallWatchStartMs = attemptStartedAt
+        lastRuntimeStallPosMs = -1L
         connStatsJob = scope.launch {
             while (true) {
                 delay(1_000)
@@ -2368,10 +2490,11 @@ class PlayerEngine(private val context: Context) {
                     bufferAheadMs = currentBufferAheadMs()
                 )
 
-                // 起播竞速结束后继续采样真实速率，但不再做候选切换/重载看门狗。
-                // 否则 HUD 会永远停在起播瞬间的 0 Kb/s，而已下载字节还停在几 MB。
+                // 起播竞速结束后继续采样真实速率：不再做候选切换，
+                // 但保留播放期断流看门狗，检测静默断流（无报错、长期零数据且缓冲/画面不前进）并自动原地重载。
                 if (raceDecided) {
                     stallSeconds = 0
+                    if (checkRuntimeStall(kbps)) break
                     continue
                 }
                 val loadingNow = _state.value.isLoading
@@ -2413,6 +2536,63 @@ class PlayerEngine(private val context: Context) {
                 }
             }
         }
+    }
+
+    /**
+     * 播放期断流检测（1 秒采样周期调用）：直播流静默断流时自动原地重载。
+     * 条件：无错误、已过起播宽限期、连续 [RUNTIME_STALL_SEC] 秒零数据且
+     * 处于缓冲中或播放位置几乎不前进。返回 true 表示已触发重载（采样协程应退出）。
+     */
+    private fun checkRuntimeStall(kbps: Int): Boolean {
+        val p = player
+        if (!isLiveStream || _state.value.error != null || userPausedForPanel ||
+            p == null || p.playbackState == Player.STATE_IDLE || p.playbackState == Player.STATE_ENDED
+        ) {
+            runtimeStallSeconds = 0
+            lastRuntimeStallPosMs = -1L
+            return false
+        }
+        if (System.currentTimeMillis() - runtimeStallWatchStartMs < RUNTIME_STALL_GRACE_MS) {
+            runtimeStallSeconds = 0
+            lastRuntimeStallPosMs = -1L
+            return false
+        }
+        val pos = p.currentPosition
+        val prevPos = lastRuntimeStallPosMs
+        lastRuntimeStallPosMs = pos
+        val buffering = p.playbackState == Player.STATE_BUFFERING || p.isLoading
+        val posStalled = prevPos >= 0 && pos - prevPos < 200L
+        if (kbps > 0 || (!buffering && !posStalled)) {
+            runtimeStallSeconds = 0
+            return false
+        }
+        runtimeStallSeconds++
+        if (runtimeStallSeconds < RUNTIME_STALL_SEC) return false
+        runtimeStallSeconds = 0
+        return triggerRuntimeStallReload()
+    }
+
+    /** 播放期断流自动重载：带次数上限与冷却，避免坏源/弱网反复重建解码器 */
+    private fun triggerRuntimeStallReload(): Boolean {
+        if (isReloading) return false
+        if (runtimeStallAutoCount >= RUNTIME_STALL_MAX_AUTO) {
+            if (!runtimeStallLimitHintShown) {
+                runtimeStallLimitHintShown = true
+                showHint("直播流长时间无数据，请按右键重载或换源")
+            }
+            return false
+        }
+        val now = System.currentTimeMillis()
+        if (now - lastRuntimeStallReloadMs < RUNTIME_STALL_COOLDOWN_MS) return false
+        runtimeStallAutoCount++
+        lastRuntimeStallReloadMs = now
+        Log.w(
+            TAG,
+            "播放期断流看门狗：连续 ${RUNTIME_STALL_SEC}s 无数据且缓冲/画面不动，" +
+                "自动原地重载(${runtimeStallAutoCount}/$RUNTIME_STALL_MAX_AUTO): $currentPlayingUrl"
+        )
+        reloadCurrentChannel(reason = RELOAD_REASON_RUNTIME_STALL)
+        return true
     }
 
     private fun stopAttemptTimeout() {
@@ -2891,6 +3071,8 @@ class PlayerEngine(private val context: Context) {
             return
         }
         isReloading = true
+        // 断流自动重载本身不清计数（受上限约束）；其它原因的重载视为新一轮恢复机会
+        if (reason != RELOAD_REASON_RUNTIME_STALL) resetRuntimeStallAutoCount()
         // 立即终止旧的起播层监测，避免旧 player 在其延迟/超时窗口内再次触发 reload
         stopAttemptTimeout()
         // 点播内容：保存当前播放位置到持久化 Store，重载后由 Store 断点续播

@@ -111,16 +111,20 @@ enum class StartChannelMode(val value: Int) {
 }
 
 /**
- * 字幕来源（三选一，互斥）：避免「流内嵌字幕」和「实时识别字幕」同屏叠两层。
+ * 字幕来源（互斥）：避免「流内嵌字幕」和「实时识别字幕」同屏叠两层。
+ * - AUTO：默认项。优先显示内置字幕（流内嵌 text 轨 / 在线中文字幕），
+ *   当前内容没有内置字幕轨时自动启用实时识别；有内置字幕时自动停掉实时识别
  * - OFF：两套字幕都关，只看画面
- * - EMBEDDED：用流/容器自带的英文字幕（PlayerView 渲染 text 轨）
+ * - EMBEDDED：只用流/容器自带的英文字幕（PlayerView 渲染 text 轨）
  * - LIVE：旁路取音做离线识别，实时上屏（此时强制关掉内嵌 text 轨）
+ *
+ * 注意：value 保持旧持久化值 0/1/2 不变，AUTO 追加为 3，避免老用户升级后设置错位。
  */
 enum class SubtitleSource(val value: Int) {
-    OFF(0), EMBEDDED(1), LIVE(2);
+    OFF(0), EMBEDDED(1), LIVE(2), AUTO(3);
 
     companion object {
-        fun fromValue(v: Int) = entries.firstOrNull { it.value == v } ?: EMBEDDED
+        fun fromValue(v: Int) = entries.firstOrNull { it.value == v } ?: AUTO
     }
 }
 
@@ -157,8 +161,8 @@ data class PlaybackSettings(
     val smoothPriority: Boolean = false,
     /** 音画同步自动恢复：持续掉帧判定为音视频漂移时自动重载重新同步 */
     val autoAvSync: Boolean = true,
-    /** 字幕来源：流内嵌英文字幕 / 实时识别字幕 / 关闭（三者互斥，不会同屏两套字幕） */
-    val subtitleSource: SubtitleSource = SubtitleSource.EMBEDDED,
+    /** 字幕来源：自动（优先内置、无则实时识别）/ 内置字幕 / 实时识别 / 关闭（互斥） */
+    val subtitleSource: SubtitleSource = SubtitleSource.AUTO,
     /** 在线中文字幕模式（0=自动 1=手动 2=关闭），持久化保存 */
     val onlineSubtitleMode: Int = 0,
     /** 实时字幕识别引擎（AUTO 按硬件自动选择） */
@@ -201,12 +205,12 @@ data class PlaybackSettings(
                 diagHudEnabled = sp.getBoolean(KEY_DIAG_HUD, false),
                 smoothPriority = sp.getBoolean(KEY_SMOOTH, false),
                 autoAvSync = sp.getBoolean(KEY_AUTO_AV_SYNC, true),
-                // 老版本只有「实时字幕开关」：开着迁移成实时字幕，否则用流内嵌字幕
+                // 老版本只有「实时字幕开关」：开着迁移成实时字幕，否则用默认「自动」
                 subtitleSource = run {
                     val saved = sp.getInt(KEY_SUBTITLE_SOURCE, -1)
                     if (saved >= 0) SubtitleSource.fromValue(saved)
                     else if (sp.getBoolean(KEY_LIVE_SUBTITLE, false)) SubtitleSource.LIVE
-                    else SubtitleSource.EMBEDDED
+                    else SubtitleSource.AUTO
                 },
                 onlineSubtitleMode = sp.getInt(KEY_ONLINE_SUBTITLE_MODE, 0),
                 asrEngineMode = AsrEngineMode.fromValue(sp.getInt(KEY_ASR_ENGINE, AsrEngineMode.AUTO.value))
@@ -362,6 +366,7 @@ object PlaybackSettingOptions {
         StartChannelMode.LAST_PLAYED to "上次频道"
     )
     val subtitleSourceOptions = listOf(
+        SubtitleSource.AUTO to "自动",
         SubtitleSource.EMBEDDED to "内置字幕",
         SubtitleSource.LIVE to "实时识别",
         SubtitleSource.OFF to "关闭"
@@ -444,6 +449,18 @@ class PlayerViewModel(private val app: Application) : AndroidViewModel(app) {
     /** 当前播放列表的来源（随 currentPlaylist 一起更新） */
     private var currentPlaylistOrigin = PlaylistOrigin()
 
+    /** 当前窗口所在完整源列表的滑窗构建器：目标全局索引 -> 「新窗口 + 目标在窗口内索引」。
+     *  仅持有原始列表引用，滑窗时仍只 map 窗口内 ±3 条，不引入全量对象分配。 */
+    private var playlistWindowBuilder: ((Int) -> Pair<List<PlaylistItem>, Int>?)? = null
+
+    /** 续播列表重建结果：窗口 + 起始索引 + 窗口起始全局偏移 + 滑窗构建器 */
+    private data class ResumePlaylist(
+        val playlist: List<PlaylistItem>,
+        val index: Int,
+        val baseIndex: Int,
+        val windowBuilder: ((Int) -> Pair<List<PlaylistItem>, Int>?)?
+    )
+
     /** 当前播放频道的索引（由 PlayerScreen 同步更新，用于 Activity 层兜底切侧边栏） */
     private var currentPlayIndex: Int = 0
 
@@ -463,6 +480,7 @@ class PlayerViewModel(private val app: Application) : AndroidViewModel(app) {
         if (sidebarLoadedScope != null && sidebarLoadedScope != scope) {
             Log.d(TAG, "initialize: 身份作用域变化 $sidebarLoadedScope -> $scope，清空侧边栏缓存")
             _uiState.value = _uiState.value.copy(sidePanel = SidePanelData())
+            playlistWindowBuilder = null
         }
         sidebarLoadedScope = scope
         // 每次进入播放界面都按「当前登录用户」重新读取，确保拿到该用户自己的设置
@@ -516,21 +534,22 @@ class PlayerViewModel(private val app: Application) : AndroidViewModel(app) {
             try {
                 val last = LastPlayedChannel.load(app)
                 if (last != null) {
-                    val (playlist, idx, base) = buildResumePlaylist(last)
-                    if (playlist.isNotEmpty()) {
-                        currentPlaylist = playlist
-                        currentPlaylistBaseIndex = base
+                    val resume = buildResumePlaylist(last)
+                    if (resume.playlist.isNotEmpty()) {
+                        currentPlaylist = resume.playlist
+                        currentPlaylistBaseIndex = resume.baseIndex
+                        playlistWindowBuilder = resume.windowBuilder
                         currentPlaylistOrigin = PlaylistOrigin(
                             kind = last.originKind,
                             sourceId = last.originSourceId,
                             category = last.originCategory
                         )
-                        currentPlayIndex = idx
-                        Log.d(TAG, "续播上次退出频道: ${last.name} idx=$idx size=${playlist.size}")
+                        currentPlayIndex = resume.index
+                        Log.d(TAG, "续播上次退出频道: ${last.name} idx=${resume.index} size=${resume.playlist.size}")
                         _uiState.value = _uiState.value.copy(
                             isLoading = false,
                             initialChannelLoaded = true,
-                            initialPlayIndex = idx,
+                            initialPlayIndex = resume.index,
                             errorMessage = null
                         )
                         return@launch
@@ -551,6 +570,7 @@ class PlayerViewModel(private val app: Application) : AndroidViewModel(app) {
                     )
                     currentPlaylist = playlist
                     currentPlaylistBaseIndex = 0
+                    playlistWindowBuilder = null
                     currentPlaylistOrigin = PlaylistOrigin(LastPlayedChannel.ORIGIN_SINGLE, null, null)
                     _uiState.value = _uiState.value.copy(
                         isLoading = false,
@@ -588,24 +608,25 @@ class PlayerViewModel(private val app: Application) : AndroidViewModel(app) {
                 return@launch
             }
             try {
-                val (playlist, idx, base) = buildResumePlaylist(last)
-                if (playlist.isEmpty()) {
+                val resume = buildResumePlaylist(last)
+                if (resume.playlist.isEmpty()) {
                     loadFirstFavoriteChannel()
                     return@launch
                 }
-                currentPlaylist = playlist
-                currentPlaylistBaseIndex = base
+                currentPlaylist = resume.playlist
+                currentPlaylistBaseIndex = resume.baseIndex
+                playlistWindowBuilder = resume.windowBuilder
                 currentPlaylistOrigin = PlaylistOrigin(
                     kind = last.originKind,
                     sourceId = last.originSourceId,
                     category = last.originCategory
                 )
-                currentPlayIndex = idx
-                Log.d(TAG, "续播上次退出频道: ${last.name} idx=$idx size=${playlist.size}")
+                currentPlayIndex = resume.index
+                Log.d(TAG, "续播上次退出频道: ${last.name} idx=${resume.index} size=${resume.playlist.size}")
                 _uiState.value = _uiState.value.copy(
                     isLoading = false,
                     initialChannelLoaded = true,
-                    initialPlayIndex = idx,
+                    initialPlayIndex = resume.index,
                     errorMessage = null
                 )
             } catch (e: Exception) {
@@ -615,12 +636,6 @@ class PlayerViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /**
-     * 按记录的来源重建续播用的播放列表，返回「列表 + 起始索引」。
-     *
-     * 重建失败（源/分类已不存在、网络异常）或列表里找不到该频道时，
-     * 退化为只含该频道的单条列表，保证「至少把上次的频道播出来」。
-     */
     /** 只保留 center 前后少量条目，返回「窗口列表 + center 在窗口内的索引」 */
     private fun <T> buildPlaylistWindow(
         source: List<T>,
@@ -635,8 +650,39 @@ class PlayerViewModel(private val app: Application) : AndroidViewModel(app) {
         return items to (safeCenter - from)
     }
 
-    private suspend fun buildResumePlaylist(last: LastPlayedChannel): Triple<List<PlaylistItem>, Int, Int> {
-        val result: Triple<List<PlaylistItem>, Int, Int>? = when (last.originKind) {
+    /** 为完整源列表建立滑窗构建器：只捕获原始列表引用，调用时仍只 map ±3 条。
+     *  目标全局索引越界时返回 null，供 Engine 停在列表首/尾不回绕。 */
+    private fun <T> windowBuilderFor(
+        source: List<T>,
+        transform: (T) -> PlaylistItem
+    ): (Int) -> Pair<List<PlaylistItem>, Int>? = { center ->
+        if (center !in source.indices) null
+        else buildPlaylistWindow(source, center, transform)
+    }
+
+    /** 切台到达窗口边界时，按完整源滑动窗口，返回「新窗口 + 目标频道在窗口内索引」。
+     *  已到完整列表首/尾或来源不可用时返回 null，由 Engine 停在边界不回跳。 */
+    fun slidePlaylistWindow(currentInWindowIndex: Int, direction: Int): Pair<List<PlaylistItem>, Int>? {
+        val builder = playlistWindowBuilder ?: return null
+        val targetGlobal = currentPlaylistBaseIndex + currentInWindowIndex + direction
+        val result = builder(targetGlobal) ?: return null
+        currentPlaylist = result.first
+        currentPlaylistBaseIndex = targetGlobal - result.second
+        Log.d(
+            TAG,
+            "滑动频道窗口: targetGlobal=$targetGlobal windowSize=${result.first.size} indexInWindow=${result.second}"
+        )
+        return result
+    }
+
+    /**
+     * 按记录的来源重建续播用的播放列表（含滑窗构建器）。
+     *
+     * 重建失败（源/分类已不存在、网络异常）或列表里找不到该频道时，
+     * 退化为只含该频道的单条列表，保证「至少把上次的频道播出来」。
+     */
+    private suspend fun buildResumePlaylist(last: LastPlayedChannel): ResumePlaylist {
+        val result: ResumePlaylist? = when (last.originKind) {
             LastPlayedChannel.ORIGIN_FAVORITES -> runCatching {
                 if (!ApiClient.isLoggedIn) {
                     null
@@ -646,7 +692,7 @@ class PlayerViewModel(private val app: Application) : AndroidViewModel(app) {
                         null
                     } else {
                         val center = last.originIndex.coerceIn(0, favorites.lastIndex)
-                        val (window, idx) = buildPlaylistWindow(favorites, center) { fav ->
+                        val builder = windowBuilderFor(favorites) { fav ->
                             PlaylistItem(
                                 name = fav.name,
                                 url = fav.url,
@@ -658,7 +704,8 @@ class PlayerViewModel(private val app: Application) : AndroidViewModel(app) {
                                 country = ""
                             )
                         }
-                        Triple(window, idx, center - idx)
+                        val (window, idx) = builder(center) ?: return@runCatching null
+                        ResumePlaylist(window, idx, center - idx, builder)
                     }
                 }
             }.getOrNull()
@@ -675,7 +722,7 @@ class PlayerViewModel(private val app: Application) : AndroidViewModel(app) {
                         null
                     } else {
                         val center = last.originIndex.coerceIn(0, channels.lastIndex)
-                        val (window, idx) = buildPlaylistWindow(channels, center) { ch ->
+                        val builder = windowBuilderFor(channels) { ch ->
                             PlaylistItem(
                                 name = ch.name,
                                 url = ch.url,
@@ -687,14 +734,15 @@ class PlayerViewModel(private val app: Application) : AndroidViewModel(app) {
                                 rf = ch.rf
                             )
                         }
-                        Triple(window, idx, center - idx)
+                        val (window, idx) = builder(center) ?: return@runCatching null
+                        ResumePlaylist(window, idx, center - idx, builder)
                     }
                 }
             }.getOrNull()
 
             else -> null
         }
-        return result ?: Triple(listOf(last.toPlaylistItem()), 0, 0)
+        return result ?: ResumePlaylist(listOf(last.toPlaylistItem()), 0, 0, null)
     }
 
     private fun loadFirstFavoriteChannel() {
@@ -704,7 +752,7 @@ class PlayerViewModel(private val app: Application) : AndroidViewModel(app) {
                 val favorites = ApiClient.getFavorites()
                 if (favorites.isNotEmpty()) {
                     // 低内存：收藏首播也只保留一个窗口，而不是整份收藏列表
-                    val (playlist, _) = buildPlaylistWindow(favorites, 0) { fav ->
+                    val builder = windowBuilderFor(favorites) { fav ->
                         PlaylistItem(
                             name = fav.name,
                             url = fav.url,
@@ -716,8 +764,10 @@ class PlayerViewModel(private val app: Application) : AndroidViewModel(app) {
                             country = ""
                         )
                     }
+                    val (playlist, _) = builder(0) ?: return@launch
                     currentPlaylist = playlist
                     currentPlaylistBaseIndex = 0
+                    playlistWindowBuilder = builder
                     currentPlaylistOrigin = PlaylistOrigin(LastPlayedChannel.ORIGIN_FAVORITES)
                     _uiState.value = _uiState.value.copy(
                         isLoading = false,
@@ -1189,8 +1239,9 @@ class PlayerViewModel(private val app: Application) : AndroidViewModel(app) {
         val safeIdx = if (idx >= 0) idx else 0
 
         // 低内存关键改动：不再把整个分类/搜索结果 map 成 PlaylistItem，
-        // 只保留当前频道前后若干条，点击瞬间的对象分配量与分类大小解耦。
-        val (playlist, windowStart) = buildPlaylistWindow(channels, safeIdx) { ch ->
+        // 只保留当前频道前后若干条，点击瞬间的对象分配量与分类大小解耦；
+        // 同时保留完整源列表引用，供切台到窗口边缘时滑动窗口。
+        val builder = windowBuilderFor(channels) { ch ->
             PlaylistItem(
                 name = ch.name,
                 url = ch.url,
@@ -1202,8 +1253,10 @@ class PlayerViewModel(private val app: Application) : AndroidViewModel(app) {
                 rf = ch.rf
             )
         }
+        val (playlist, startIndex) = builder(safeIdx) ?: return emptyList<PlaylistItem>() to 0
         currentPlaylist = playlist
-        currentPlaylistBaseIndex = safeIdx - windowStart
+        currentPlaylistBaseIndex = safeIdx - startIndex
+        playlistWindowBuilder = builder
         // 记录列表来源：续播时据此重建同一份列表（搜索结果无法复原，退化为单条）
         currentPlaylistOrigin = if (state.sidePanel.isSearchMode) {
             PlaylistOrigin(LastPlayedChannel.ORIGIN_SINGLE)
@@ -1223,7 +1276,7 @@ class PlayerViewModel(private val app: Application) : AndroidViewModel(app) {
         _uiState.value = _uiState.value.copy(
             sidePanel = state.sidePanel.copy(selectedChannelIndex = safeIdx)
         )
-        return playlist to windowStart
+        return playlist to startIndex
     }
 
     // ===== 搜索功能 =====
@@ -1554,6 +1607,7 @@ class PlayerViewModel(private val app: Application) : AndroidViewModel(app) {
         currentPlaylist = emptyList()
         currentPlaylistBaseIndex = 0
         currentPlaylistOrigin = PlaylistOrigin()
+        playlistWindowBuilder = null
         reloadUserScopedSettings()
     }
 

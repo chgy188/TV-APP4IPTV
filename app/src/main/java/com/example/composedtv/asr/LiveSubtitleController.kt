@@ -42,7 +42,11 @@ class LiveSubtitleController(context: Context) {
     private var engine: AsrEngine? = null
     private var startJob: Job? = null
     private var consumerJob: Job? = null
+    /** 已确认句子（降级模式）的延迟清除任务 */
     private var clearJob: Job? = null
+    /** 未确认 partial 的超时清除任务（文本稳定后自动撤下） */
+    private var partialClearJob: Job? = null
+    private var lastPartialAtMs = 0L
     private var currentKind: AsrEngineKind? = null
 
     /** 上一句已确认文本，用于剪掉 partial 里重复的结尾 */
@@ -141,6 +145,8 @@ class LiveSubtitleController(context: Context) {
                 it.copy(
                     active = true,
                     statusText = "实时英文字幕已启用（$engineLabel）",
+                    lines = emptyList(),
+                    partial = "",
                     cues = emptyList(),
                     asrLagMs = 0L
                 )
@@ -155,6 +161,11 @@ class LiveSubtitleController(context: Context) {
         PcmTapBus.stopCapture()
         consumerJob?.cancel()
         consumerJob = null
+        clearJob?.cancel()
+        clearJob = null
+        partialClearJob?.cancel()
+        partialClearJob = null
+        lastPartialAtMs = 0L
         try {
             engine?.reset()
         } catch (_: Throwable) {
@@ -405,17 +416,23 @@ class LiveSubtitleController(context: Context) {
         }
         // ASR 落后程度：环形缓冲里还堆着多少毫秒没喂进引擎（16 samples = 1ms）
         val lagMs = PcmTapBus.available() / 16L
-        clearJob?.cancel()
 
         if (cleanFinal.isNotEmpty()) {
+            // 断句确认：收掉上一条的清除定时器与进行中的 partial
+            clearJob?.cancel()
+            clearJob = null
+            partialClearJob?.cancel()
+            partialClearJob = null
             lastFinal = cleanFinal
             val wrapped = wrapLines(cleanFinal)
             val now = mediaNow()
             if (now > 0L) {
-                // 句子窗口用媒体时间：起点取「这句第一次出现 partial 的时刻」，终点取确认时刻
-                val start = if (segmentStartMs > 0L) segmentStartMs else (now - 1_500L)
+                // 句子窗口用媒体时间：起点取「这句第一次出现 partial 的时刻」，
+                // 并限制最大回溯，避免长句/停顿让时间窗盖住之前的画面
+                val rawStart = if (segmentStartMs > 0L) segmentStartMs else (now - 1_500L)
+                val start = rawStart.coerceIn(now - SEGMENT_MAX_BACK_MS, now).coerceAtLeast(0L)
                 val cue = SubtitleCue(
-                    startMs = start.coerceAtLeast(0L),
+                    startMs = start,
                     endMs = now + CUE_HOLD_MS,
                     text = wrapped.joinToString("\n")
                 )
@@ -435,19 +452,34 @@ class LiveSubtitleController(context: Context) {
                 _ui.update { current -> current.copy(lines = wrapped, partial = "", asrLagMs = lagMs) }
             }
             segmentStartMs = -1L
-            // 说完了保持一段时间再淡出，避免旧字幕一直占着屏幕
+            // 已确认句保持一段时间再淡出（只清 lines，不碰正在识别的新 partial）
             clearJob = scope.launch {
                 delay(LINE_LINGER_MS)
-                _ui.update { it.copy(lines = emptyList(), partial = "") }
+                _ui.update { it.copy(lines = emptyList()) }
             }
         } else {
+            // 空 partial（静音/引擎心跳）：不打断已有清除定时器，让断句与超时逻辑正常收尾
+            if (cleanPartial.isEmpty()) return
             val wrapped = wrapLines(stripOverlap(cleanPartial))
             if (wrapped.isEmpty()) return
             if (segmentStartMs <= 0L) segmentStartMs = mediaNow()
             val text = wrapped.joinToString("\n")
+            val textChanged = _ui.value.partial != text
             _ui.update { current ->
                 if (current.partial == text && current.asrLagMs == lagMs) current
                 else current.copy(partial = text, asrLagMs = lagMs)
+            }
+            // 仅当文本真正变化才续期；文本稳定超过 PARTIAL_LINGER_MS 自动撤下，
+            // 避免说话停顿或断句丢失时半句残留在屏幕上。
+            if (textChanged) {
+                partialClearJob?.cancel()
+                lastPartialAtMs = android.os.SystemClock.elapsedRealtime()
+                partialClearJob = scope.launch {
+                    delay(PARTIAL_LINGER_MS)
+                    if (android.os.SystemClock.elapsedRealtime() - lastPartialAtMs >= PARTIAL_LINGER_MS) {
+                        _ui.update { it.copy(partial = "") }
+                    }
+                }
             }
         }
     }
@@ -492,6 +524,9 @@ class LiveSubtitleController(context: Context) {
         startJob = null
         clearJob?.cancel()
         clearJob = null
+        partialClearJob?.cancel()
+        partialClearJob = null
+        lastPartialAtMs = 0L
         PcmTapBus.stopCapture()
         val consumer = consumerJob
         consumerJob = null
@@ -537,6 +572,10 @@ class LiveSubtitleController(context: Context) {
         private const val CHUNK_SAMPLES = 3_200 // 200ms @16k
         private const val MAX_LINES = 2
         private const val LINE_LINGER_MS = 5_000L
+        /** 未确认 partial 文本稳定多久后自动撤下，避免停顿/断句丢失时半句残留 */
+        private const val PARTIAL_LINGER_MS = 2_500L
+        /** cue 起点最多回溯多久，避免长句时间窗覆盖过宽 */
+        private const val SEGMENT_MAX_BACK_MS = 8_000L
 
         /** 句子确认后，字幕额外停留多久（时间轴窗口 = 确认时刻 + 该值） */
         private const val CUE_HOLD_MS = 1_500L
