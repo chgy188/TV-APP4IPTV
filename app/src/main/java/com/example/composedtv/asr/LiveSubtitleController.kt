@@ -35,6 +35,11 @@ class LiveSubtitleController(context: Context) {
 
     private var enabled = false
     private var mode = AsrEngineMode.AUTO
+    /** final 英文句异步翻译为中文（独立协程，不阻塞 ASR 喂 PCM） */
+    private val translator = SubtitleTranslator(::onTranslationResult)
+    /** 用户设置里的翻译开关；与识别启用状态一起决定 translator 是否受理 */
+    private var wantTranslation = false
+    private var cueSeq = 0L
 
     @Volatile
     private var playing = false
@@ -94,6 +99,8 @@ class LiveSubtitleController(context: Context) {
 
     /** 当前未确认句子「开始被识别到」的媒体时间；-1 表示无进行中的句子 */
     private var segmentStartMs: Long = -1L
+    /** 当前 lines 对应的 cue id；译文异步返回后靠它判断该不该替换当前显示行 */
+    private var lastLineCueId: Long = -1L
 
     fun setMediaClock(clock: () -> Long) {
         mediaClock = clock
@@ -109,11 +116,18 @@ class LiveSubtitleController(context: Context) {
         return if (v > 0L) v else -1L
     }
 
+    /** 设置变更时由 PlayerEngine 调用（播放中修改即时生效，无需重启识别引擎） */
+    fun configureTranslation(enabled: Boolean) {
+        wantTranslation = enabled
+        translator.configure(enabled && this.enabled)
+    }
+
     /** 设置变更时由 PlayerEngine 调用（播放中修改即时生效） */
     fun configure(enabled: Boolean, mode: AsrEngineMode) {
         val changed = this.enabled != enabled || this.mode != mode
         this.enabled = enabled
         this.mode = mode
+        translator.configure(wantTranslation && enabled)
         if (!changed) {
             refreshModelReady()
             return
@@ -166,11 +180,13 @@ class LiveSubtitleController(context: Context) {
         partialClearJob?.cancel()
         partialClearJob = null
         lastPartialAtMs = 0L
+        translator.clear()
         try {
             engine?.reset()
         } catch (_: Throwable) {
         }
         segmentStartMs = -1L
+        lastLineCueId = -1L
         _ui.update {
             it.copy(
                 active = false,
@@ -235,6 +251,7 @@ class LiveSubtitleController(context: Context) {
 
     fun release() {
         stopInternal()
+        translator.release()
         scope.cancel()
     }
 
@@ -426,6 +443,8 @@ class LiveSubtitleController(context: Context) {
             lastFinal = cleanFinal
             val wrapped = wrapLines(cleanFinal)
             val now = mediaNow()
+            val cueId = ++cueSeq
+            lastLineCueId = cueId
             if (now > 0L) {
                 // 句子窗口用媒体时间：起点取「这句第一次出现 partial 的时刻」，
                 // 并限制最大回溯，避免长句/停顿让时间窗盖住之前的画面
@@ -434,7 +453,8 @@ class LiveSubtitleController(context: Context) {
                 val cue = SubtitleCue(
                     startMs = start,
                     endMs = now + CUE_HOLD_MS,
-                    text = wrapped.joinToString("\n")
+                    text = wrapped.joinToString("\n"),
+                    id = cueId
                 )
                 _ui.update { current ->
                     val kept = current.cues
@@ -451,6 +471,8 @@ class LiveSubtitleController(context: Context) {
                 // 拿不到播放位置（还没起播）：退化成「无时间轴」模式，仍按老逻辑显示
                 _ui.update { current -> current.copy(lines = wrapped, partial = "", asrLagMs = lagMs) }
             }
+            // 英文立即上屏，翻译在独立协程里异步进行；失败保持英文，不影响识别吞吐
+            translator.submit(cueId, cleanFinal)
             segmentStartMs = -1L
             // 已确认句保持一段时间再淡出（只清 lines，不碰正在识别的新 partial）
             clearJob = scope.launch {
@@ -484,6 +506,47 @@ class LiveSubtitleController(context: Context) {
         }
     }
 
+    /**
+     * 译文异步返回：按 [id] 精确替换对应 cue 的文本，并把 endMs 顺延到「译文完成时刻 + 停留时长」，
+     * 避免刚返回的中文因时间窗已过而被 UI 轮询漏掉。若当前显示的仍是这句英文，则同步换成中文。
+     */
+    private fun onTranslationResult(id: Long, translated: String) {
+        if (!playing) return
+        val zhWrapped = wrapLines(translated, maxChars = 28)
+        if (zhWrapped.isEmpty()) return
+        val zhText = zhWrapped.joinToString("\n")
+        val now = mediaNow()
+        var restartClear = false
+        _ui.update { current ->
+            val idx = current.cues.indexOfFirst { it.id == id }
+            val oldText = if (idx >= 0) current.cues[idx].text else null
+            val cues = if (idx >= 0) {
+                val old = current.cues[idx]
+                val updated = old.copy(
+                    text = zhText,
+                    endMs = maxOf(old.endMs, now + CUE_HOLD_MS)
+                )
+                current.cues.toMutableList().also { it[idx] = updated }
+            } else {
+                current.cues
+            }
+            val isCurrentLine = lastLineCueId == id &&
+                (oldText == null || current.lines.joinToString("\n") == oldText)
+            if (isCurrentLine) restartClear = true
+            current.copy(
+                cues = cues,
+                lines = if (isCurrentLine) zhWrapped else current.lines
+            )
+        }
+        if (restartClear) {
+            clearJob?.cancel()
+            clearJob = scope.launch {
+                delay(LINE_LINGER_MS)
+                _ui.update { it.copy(lines = emptyList()) }
+            }
+        }
+    }
+
     /** Vosk 的 partial 常把上一句结尾重复一遍，这里把重复的开头部分剪掉 */
     private fun stripOverlap(partial: String): String {
         val fw = lastFinal.split(' ').filter { it.isNotBlank() }
@@ -498,13 +561,27 @@ class LiveSubtitleController(context: Context) {
         return partial
     }
 
-    /** 按词折成最多 MAX_LINES 行，避免一整句挤成四五行盖住画面 */
+    /** 按词折成最多 MAX_LINES 行；中文无空格时按字数切分，避免一整句挤成多行盖住画面 */
     private fun wrapLines(text: String, maxChars: Int = 56): List<String> {
         if (text.isEmpty()) return emptyList()
+        val words = text.split(' ').filter { it.isNotEmpty() }
+        if (words.size == 1 && words[0].length > maxChars) {
+            val s = words[0]
+            val out = ArrayList<String>()
+            var i = 0
+            while (i < s.length && out.size < MAX_LINES) {
+                val end = minOf(i + maxChars, s.length)
+                out.add(s.substring(i, end))
+                i = end
+            }
+            if (i < s.length && out.isNotEmpty()) {
+                out[out.lastIndex] = out.last().dropLast(1) + "…"
+            }
+            return out
+        }
         val out = ArrayList<String>()
         val sb = StringBuilder()
-        for (w in text.split(' ')) {
-            if (w.isEmpty()) continue
+        for (w in words) {
             if (sb.isNotEmpty() && sb.length + 1 + w.length > maxChars) {
                 out.add(sb.toString())
                 sb.setLength(0)
@@ -527,12 +604,14 @@ class LiveSubtitleController(context: Context) {
         partialClearJob?.cancel()
         partialClearJob = null
         lastPartialAtMs = 0L
+        translator.clear()
         PcmTapBus.stopCapture()
         val consumer = consumerJob
         consumerJob = null
         val e = engine
         engine = null
         currentKind = null
+        lastLineCueId = -1L
         _ui.update {
             it.copy(
                 active = false,

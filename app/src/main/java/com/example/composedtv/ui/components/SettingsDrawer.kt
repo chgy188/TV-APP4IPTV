@@ -97,8 +97,10 @@ fun SettingsDrawer(
     // ===== 首播频道（仅登录用户） =====
     isGuest: Boolean = false,
     onStartChannelModeChange: (StartChannelMode) -> Unit = {},
-    // ===== 字幕来源（内置英文字幕 / 实时识别 / 关闭，三选一互斥） =====
+    // ===== 字幕来源（自动 / 内置 / 实时识别 / 关闭，四选一互斥） =====
     onSubtitleSourceChange: (SubtitleSource) -> Unit = {},
+    // ===== 实时识别英文字幕翻译为中文 =====
+    onTranslateToChineseChange: (Boolean) -> Unit = {},
     // ===== 在线中文字幕（自动备播注入 / 手动 CC 触发 / 关闭） =====
     onOnlineSubtitleModeChange: (OnlineSubtitleSettingMode) -> Unit = {},
     onAsrEngineChange: (AsrEngineMode) -> Unit = {},
@@ -123,7 +125,8 @@ fun SettingsDrawer(
     val groups = remember(
         settings.directTimeoutMs, settings.proxyTimeoutMs,
         settings.rendererMode, settings.startChannelMode, settings.smoothPriority,
-        settings.autoAvSync, settings.subtitleSource, settings.onlineSubtitleMode, settings.asrEngineMode,
+        settings.autoAvSync, settings.subtitleSource, settings.translateToChinese,
+        settings.onlineSubtitleMode, settings.asrEngineMode,
         isGuest, diagEnabled, guideStatusText,
         asrStatusText, asrModelReady, asrDownloading, asrDownloadPercent, asrModelApproxMb
     ) {
@@ -137,6 +140,18 @@ fun SettingsDrawer(
                 selectedIndex = PlaybackSettingOptions.subtitleSourceOptions
                     .indexOfFirst { it.first == settings.subtitleSource }.coerceAtLeast(0)
             ),
+            // 仅在可能启用实时识别时显示翻译开关；失败静默回退英文，不影响识别与内置字幕
+            if (settings.subtitleSource == SubtitleSource.LIVE ||
+                settings.subtitleSource == SubtitleSource.AUTO
+            ) SettingGroupDef(
+                title = "实时字幕翻译",
+                note = "仅翻译已确认的英文句子；服务不可用时自动显示英文",
+                options = listOf(
+                    "翻译为中文" to { onTranslateToChineseChange(true) },
+                    "保持英文" to { onTranslateToChineseChange(false) }
+                ),
+                selectedIndex = if (settings.translateToChinese) 0 else 1
+            ) else null,
             // 游客没有收藏，首播固定为「上次退出频道」，无需该分组
             if (isGuest) null else SettingGroupDef(
                 title = "首播频道",

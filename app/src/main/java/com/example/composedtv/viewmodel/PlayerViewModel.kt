@@ -166,7 +166,9 @@ data class PlaybackSettings(
     /** 在线中文字幕模式（0=自动 1=手动 2=关闭），持久化保存 */
     val onlineSubtitleMode: Int = 0,
     /** 实时字幕识别引擎（AUTO 按硬件自动选择） */
-    val asrEngineMode: AsrEngineMode = AsrEngineMode.AUTO
+    val asrEngineMode: AsrEngineMode = AsrEngineMode.AUTO,
+    /** 将实时识别的英文字幕翻译为中文（仅 LIVE / AUTO 回退实时识别时生效） */
+    val translateToChinese: Boolean = true
 ) {
 
     /** 实时识别是否启用（由字幕来源派生，避免两处状态打架） */
@@ -185,6 +187,7 @@ data class PlaybackSettings(
         private const val KEY_ONLINE_SUBTITLE_MODE = "online_subtitle_mode"
         private const val KEY_LIVE_SUBTITLE = "live_subtitle_enabled" // 旧键，仅用于一次性迁移
         private const val KEY_ASR_ENGINE = "asr_engine_mode"
+        private const val KEY_TRANSLATE_TO_ZH = "translate_to_zh"
 
         fun load(context: Context): PlaybackSettings {
             // 旧版（无用户后缀）数据一次性迁移到当前用户作用域
@@ -213,7 +216,8 @@ data class PlaybackSettings(
                     else SubtitleSource.AUTO
                 },
                 onlineSubtitleMode = sp.getInt(KEY_ONLINE_SUBTITLE_MODE, 0),
-                asrEngineMode = AsrEngineMode.fromValue(sp.getInt(KEY_ASR_ENGINE, AsrEngineMode.AUTO.value))
+                asrEngineMode = AsrEngineMode.fromValue(sp.getInt(KEY_ASR_ENGINE, AsrEngineMode.AUTO.value)),
+                translateToChinese = sp.getBoolean(KEY_TRANSLATE_TO_ZH, true)
             )
         }
 
@@ -232,6 +236,7 @@ data class PlaybackSettings(
                 .putInt(KEY_ONLINE_SUBTITLE_MODE, s.onlineSubtitleMode)
                 .putBoolean(KEY_LIVE_SUBTITLE, s.liveSubtitleEnabled)
                 .putInt(KEY_ASR_ENGINE, s.asrEngineMode.value)
+                .putBoolean(KEY_TRANSLATE_TO_ZH, s.translateToChinese)
                 .apply()
         }
     }
@@ -1576,6 +1581,11 @@ class PlayerViewModel(private val app: Application) : AndroidViewModel(app) {
     /** 实时字幕识别引擎（AUTO / Zipformer / Vosk） */
     fun updateAsrEngineMode(mode: AsrEngineMode) {
         commitSettings(_uiState.value.playbackSettings.copy(asrEngineMode = mode))
+    }
+
+    /** 实时识别英文字幕是否翻译为中文（仅 final 句异步翻译，失败回退英文） */
+    fun updateTranslateToChinese(enabled: Boolean) {
+        commitSettings(_uiState.value.playbackSettings.copy(translateToChinese = enabled))
     }
 
     private fun commitSettings(next: PlaybackSettings) {

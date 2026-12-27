@@ -496,6 +496,9 @@ class PlayerEngine(private val context: Context) {
             }
         }
         asrEngineMode = s.asrEngineMode
+        // 实时识别英文字幕翻译为中文：只影响 final 句，失败静默回退英文
+        // AUTO 回退启停识别时，LiveSubtitleController.configure 会按 wantTranslation 重新门控翻译
+        liveSubtitleController.configureTranslation(s.translateToChinese)
         // 字幕来源四选一：自动 / 内置 / 实时识别 / 关闭，互斥，避免同屏两套字幕
         // 字幕来源只在真的变化时下发：运行中重复下发同一个值会触发解码器重配（见 applySubtitleSourceTo 注释）
         if (s.subtitleSource != lastSubtitleSourceSetting) {
@@ -531,6 +534,7 @@ class PlayerEngine(private val context: Context) {
     private var asrEngineMode: com.example.composedtv.asr.AsrEngineMode =
         com.example.composedtv.asr.AsrEngineMode.AUTO
 
+
     /** 「该频道没有内置字幕」只提示一次，避免每次轨道刷新都弹 */
     private var embeddedHintShownFor: String? = null
 
@@ -558,10 +562,11 @@ class PlayerEngine(private val context: Context) {
             if (subtitleSource == com.example.composedtv.viewmodel.SubtitleSource.AUTO) {
                 syncAutoLiveFallback(hasText, mediaReady)
                 if (hasText) return
+                if (!mediaReady) return
                 val key = currentPlayingUrl ?: return
                 if (embeddedHintShownFor == key) return
                 embeddedHintShownFor = key
-                if (mediaReady) showHint("本频道无内置字幕，已自动启用实时识别")
+                showHint("本频道无内置字幕，已自动启用实时识别")
                 return
             }
             if (subtitleSource != com.example.composedtv.viewmodel.SubtitleSource.EMBEDDED) return

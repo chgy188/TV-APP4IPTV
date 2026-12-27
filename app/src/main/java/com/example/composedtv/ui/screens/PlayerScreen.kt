@@ -1142,6 +1142,7 @@ fun PlayerScreen(
             isGuest = isGuest,
             onStartChannelModeChange = { vm.updateStartChannelMode(it) },
             onSubtitleSourceChange = { vm.updateSubtitleSource(it) },
+            onTranslateToChineseChange = { vm.updateTranslateToChinese(it) },
             onOnlineSubtitleModeChange = { vm.updateOnlineSubtitleMode(it) },
             onAsrEngineChange = { vm.updateAsrEngineMode(it) },
             onAsrModelDownload = { engine.downloadAsrModelNow() },

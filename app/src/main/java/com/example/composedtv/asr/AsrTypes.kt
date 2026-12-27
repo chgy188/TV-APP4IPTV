@@ -60,7 +60,9 @@ data class AsrDeviceProfile(
 data class SubtitleCue(
     val startMs: Long,
     val endMs: Long,
-    val text: String
+    val text: String,
+    /** 句唯一标识：译文异步返回后靠它精确替换对应句，避免误改新句 */
+    val id: Long = 0L
 )
 
 /** 实时字幕 UI 状态（供 Compose 悬浮层 / 设置抽屉读取） */

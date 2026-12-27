@@ -1,0 +1,18 @@
+[Unit]
+Description=Subtitle Translation Service (CTranslate2 en->zh)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@APP_DIR@
+Environment=PYTHONUNBUFFERED=1
+Environment=TRANSLATE_COMPUTE_TYPE=int8_float32
+ExecStart=@APP_DIR@/.venv/bin/uvicorn translate_server:app --host 127.0.0.1 --port 8765 --workers 1
+Restart=always
+RestartSec=3
+MemoryMax=2G
+
+[Install]
+WantedBy=multi-user.target

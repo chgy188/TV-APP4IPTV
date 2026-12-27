@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
@@ -611,6 +612,21 @@ object ApiClient {
         try { getPublicSources(); true } catch (e: Throwable) {
             Log.w(TAG, "ping failed: ${e.message}"); false
         }
+    }
+
+    /**
+     * 实时英文字幕翻译（en→zh）：仅对已确认的 final 句调用，短超时、失败由调用方静默回退英文。
+     * 复用现有 OkHttpClient 与 http→https 协议探测，不额外建连接池（低内存盒友好）。
+     */
+    suspend fun translateSubtitle(text: String): String? = withContext(Dispatchers.IO) {
+        val body = JSONObject()
+            .put("text", text)
+            .put("from", "en")
+            .put("to", "zh")
+        // 翻译是实时字幕旁路，绝不能拖慢 ASR：用协程超时封顶（含 http/https 协议探测重试）
+        val resp = withTimeout(1_800L) { exec(authedSend("/api/translate", "POST", body)) }
+        if (resp.has("error")) return@withContext null
+        resp.optString("text").ifBlank { null }
     }
 
     suspend fun getPublicSources(): List<ApiSource> = withContext(Dispatchers.IO) {
