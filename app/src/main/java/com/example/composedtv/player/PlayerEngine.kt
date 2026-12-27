@@ -11,6 +11,7 @@ import androidx.media3.common.MediaItem.SubtitleConfiguration
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.text.CueGroup
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.datasource.DataSource
@@ -37,6 +38,7 @@ import com.example.composedtv.asr.AsrRenderersFactory
 import com.example.composedtv.asr.LiveSubtitleController
 import com.example.composedtv.asr.LiveSubtitleUi
 import com.example.composedtv.asr.PcmTapBus
+import com.example.composedtv.asr.SubtitleTranslator
 import com.example.composedtv.debug.DebugDiagnostics
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancel
@@ -44,6 +46,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -385,6 +388,72 @@ class PlayerEngine(private val context: Context) {
     val overlaySubtitleAllowed: StateFlow<Boolean> = _overlayGate.asStateFlow()
 
     /** 重算叠加字幕闸门；不允许时立刻撤下叠加层并作废预取，避免"关了还在显示" */
+    /** 内置字幕轨翻译状态（true 时 PlayerScreen 隐藏原生 exo_subtitles，改由本 StateFlow 叠加中文） */
+    val embeddedTranslateActive: StateFlow<Boolean>
+        get() = _embeddedTranslateEnabledFlow.asStateFlow()
+
+    private val _embeddedTranslateEnabledFlow = MutableStateFlow(false)
+
+    @Volatile
+    private var embeddedTranslateEnabled = false
+
+    @Volatile
+    private var latestEmbeddedReqId = 0L
+
+    private var lastEmbeddedSourceText = ""
+    private var lastEmbeddedRenderedText = ""
+
+    private val _embeddedSubtitleText = MutableStateFlow("")
+
+    /** 内置字幕翻译后的当前显示文本（未译文返回前先放英文原文，译文回来后原地替换） */
+    val embeddedSubtitleText: StateFlow<String> = _embeddedSubtitleText.asStateFlow()
+
+    private val embeddedTranslator = SubtitleTranslator { id, zh ->
+        if (embeddedTranslateEnabled && id == latestEmbeddedReqId && zh.isNotBlank()) {
+            lastEmbeddedRenderedText = zh
+            _embeddedSubtitleText.value = zh
+            Log.i("SubtitleTranslator", "内置字幕译文已上屏 id=$id: $zh")
+        }
+    }
+
+    private fun configureEmbeddedTranslation(enable: Boolean) {
+        val changed = embeddedTranslateEnabled != enable
+        embeddedTranslateEnabled = enable
+        _embeddedTranslateEnabledFlow.value = enable
+        embeddedTranslator.configure(enable)
+        if (!enable || changed) {
+            latestEmbeddedReqId++
+            lastEmbeddedSourceText = ""
+            lastEmbeddedRenderedText = ""
+            _embeddedSubtitleText.value = ""
+        }
+        if (changed) Log.i(TAG, "内置字幕翻译开关 -> $enable")
+    }
+
+    private val embeddedSubtitleListener = object : Player.Listener {
+        override fun onCues(cueGroup: CueGroup) {
+            if (!embeddedTranslateEnabled) return
+            val text = cueGroup.cues.mapNotNull { it.text?.toString()?.trim() }
+                .filter { it.isNotEmpty() }
+                .joinToString("\n")
+            if (text.isBlank()) {
+                latestEmbeddedReqId++
+                lastEmbeddedSourceText = ""
+                lastEmbeddedRenderedText = ""
+                _embeddedSubtitleText.value = ""
+                return
+            }
+            // 同一句重复回调（onCues 会随刷新多次触发）：译文已上屏或原文正在翻，都不要重发
+            if (text == lastEmbeddedSourceText) return
+            lastEmbeddedSourceText = text
+            val id = ++latestEmbeddedReqId
+            if (text == lastEmbeddedRenderedText) return
+            // 新句子：先显示英文保证及时性，译文回来由回调替换为中文
+            _embeddedSubtitleText.value = text
+            embeddedTranslator.submit(id, text)
+        }
+    }
+
     private fun refreshOverlayGate() {
         val allow = embeddedSourceActive && onlineSubtitleMode != OnlineSubtitleMode.OFF
         _overlayGate.value = allow
@@ -505,6 +574,11 @@ class PlayerEngine(private val context: Context) {
             lastSubtitleSourceSetting = s.subtitleSource
             applySubtitleSource(s.subtitleSource)
         }
+        // 内置字幕轨英译中：开启后走 onCues 拦截原文翻译，由应用层叠加中文（原生字幕 View 由 UI 隐藏）
+        val wantEmbeddedTranslate = s.translateToChinese &&
+            (subtitleSource == com.example.composedtv.viewmodel.SubtitleSource.EMBEDDED ||
+                subtitleSource == com.example.composedtv.viewmodel.SubtitleSource.AUTO)
+        configureEmbeddedTranslation(wantEmbeddedTranslate)
         // 实时英文字幕：开关 / 引擎选择即时生效（播放中切换会自动重启识别）。
         // AUTO 模式只有在「当前频道确认没有内置字幕轨」时才启用实时识别（见 subtitleAvailabilityListener）。
         liveSubtitleController.configure(
@@ -780,6 +854,7 @@ class PlayerEngine(private val context: Context) {
             // 新绑定的主 player 也要按当前字幕来源设置文字轨（LIVE 时关掉内嵌字幕）
             applySubtitleSourceTo(exo)
             exo.addListener(subtitleAvailabilityListener)
+            exo.addListener(embeddedSubtitleListener)
             liveSubtitleController.onPlaybackStarted()
         } else {
             liveSubtitleController.onPlaybackStopped()
@@ -3327,6 +3402,7 @@ class PlayerEngine(private val context: Context) {
         playlist = emptyList()
         // 释放实时字幕引擎（模型文件保留，下次开启无需重新下载）
         liveSubtitleController.release()
+        embeddedTranslator.release()
         // 彻底取消内部协程作用域，避免离开播放界面后仍有挂起任务持有资源
         scope.cancel()
     }

@@ -295,6 +295,8 @@ fun PlayerScreen(
     // 应用层在线字幕（备播注入未赶上时的安全通道）：200ms tick 喂位置，控制器内部外推对齐
     val onlineSubtitleText by engine.onlineSubtitleText.collectAsState()
     val overlaySubtitleAllowed by engine.overlaySubtitleAllowed.collectAsState()
+    val embeddedSubtitleText by engine.embeddedSubtitleText.collectAsState()
+    val embeddedTranslateActive by engine.embeddedTranslateActive.collectAsState()
     LaunchedEffect(Unit) {
         while (true) {
             val p = currentPlayer
@@ -907,6 +909,13 @@ fun PlayerScreen(
                 if (view.player !== currentPlayer) {
                     view.player = currentPlayer
                 }
+                // 内置字幕翻译开启时：隐藏原生 exo_subtitles（仅不绘制，仍解码并回调 onCues），
+                // 中文译文改由下方 LiveSubtitleOverlay 旁的 SubtitleBar 叠加显示，避免中英双轨叠压。
+                view.subtitleView?.visibility = if (embeddedTranslateActive) {
+                    android.view.View.INVISIBLE
+                } else {
+                    android.view.View.VISIBLE
+                }
                 // 每次 update 时再次确保焦点属性（防止内部状态变化恢复默认值）
                 view.isFocusable = false
                 view.isFocusableInTouchMode = false
@@ -1125,8 +1134,15 @@ fun PlayerScreen(
             bottomPadding = subtitleBottomPadding
         )
 
+        // 内置字幕轨翻译结果：与实时字幕同一套原生 SubtitleView 样式与位置
+        if (embeddedSubtitleText.isNotBlank() && !liveSubtitleUi.enabled) {
+            SubtitleBar(embeddedSubtitleText, subtitleBottomPadding)
+        }
+
         // 应用层在线中文字幕（低内存盒安全链路：不碰解码器，纯 UI 渲染）
-        if (onlineSubtitleText.isNotBlank() && overlaySubtitleAllowed && !liveSubtitleUi.enabled) {
+        if (onlineSubtitleText.isNotBlank() && overlaySubtitleAllowed &&
+            !liveSubtitleUi.enabled && embeddedSubtitleText.isBlank()
+        ) {
             SubtitleBar(onlineSubtitleText, subtitleBottomPadding)
         }
 
