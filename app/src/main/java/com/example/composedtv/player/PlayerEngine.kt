@@ -159,6 +159,9 @@ class PlayerEngine(private val context: Context) {
         /** 内置字幕翻译：超时未出译文时的英文兜底等待 / 中文最短可读停留保护 */
         private const val EMBEDDED_EN_FALLBACK_DELAY_MS = 1_200L
         private const val EMBEDDED_MIN_ZH_HOLD_MS = 2_000L
+        /** AUTO 内置轨看门狗：累计真实播放满 8s 仍无一条非空内置字幕则回退实时识别 */
+        private const val AUTO_EMBEDDED_CUE_GRACE_MS = 8_000L
+        private const val AUTO_CUE_WATCHDOG_TICK_MS = 500L
         /** 由实例 init 注入的应用缓存目录，供 playHttpClient 创建 HTTP 缓存 */
         private lateinit var httpCacheDir: java.io.File
         /** 老设备（Android 6.0.1 及以下，如海信老电视）适配阈值：降级为单路顺序播放，避免双路解码卡顿 */
@@ -463,6 +466,15 @@ class PlayerEngine(private val context: Context) {
 
     private val embeddedSubtitleListener = object : Player.Listener {
         override fun onCues(cueGroup: CueGroup) {
+            // AUTO 看门狗用：只要真出过非空内置字幕，就认定内置轨有效并停止计时
+            if (cueGroup.cues.any { !it.text.isNullOrBlank() }) {
+                embeddedCueSeenForItem = true
+                if (autoCueFallbackLatchedUrl != currentPlayingUrl) {
+                    autoCueWatchdogJob?.cancel()
+                    autoCueWatchdogJob = null
+                    autoCueWatchdogUrl = null
+                }
+            }
             if (!embeddedTranslateEnabled) return
             val text = cueGroup.cues.mapNotNull { it.text?.toString()?.trim() }
                 .filter { it.isNotEmpty() }
@@ -674,8 +686,66 @@ class PlayerEngine(private val context: Context) {
     /** 上次真正下发过的字幕来源，用于避免重复设置（重复设置会触发 MTK 解码器重配） */
     private var lastSubtitleSourceSetting: com.example.composedtv.viewmodel.SubtitleSource? = null
 
-    /** AUTO 模式下：当前频道确认没有内置字幕轨而自动回退到实时识别 */
+    /** AUTO 模式下：当前频道确认没有内置字幕轨（或内置轨无字幕输出）而自动回退到实时识别 */
+    @Volatile
     private var autoLiveFallback = false
+
+    /** AUTO 内置轨看门狗：宽限期内是否收到过非空内置字幕（区分「轨存在但不出字」） */
+    @Volatile
+    private var embeddedCueSeenForItem = false
+    private var autoCueWatchdogJob: Job? = null
+    private var autoCueWatchdogUrl: String? = null
+
+    /** 已因「内置轨不出字」锁定回退到实时识别的 URL；锁定后本频道内不被后续 onTracksChanged 关掉 */
+    @Volatile
+    private var autoCueFallbackLatchedUrl: String? = null
+
+    private fun armAutoCueWatchdog(hasTextTrack: Boolean, mediaReady: Boolean) {
+        val url = currentPlayingUrl
+        val shouldRun = subtitleSource == com.example.composedtv.viewmodel.SubtitleSource.AUTO &&
+            mediaReady && hasTextTrack && url.isNotBlank() &&
+            !embeddedCueSeenForItem && autoCueFallbackLatchedUrl != url
+        if (!shouldRun) {
+            autoCueWatchdogJob?.cancel()
+            autoCueWatchdogJob = null
+            autoCueWatchdogUrl = null
+            return
+        }
+        // 同一个 URL 已在计时：不因频繁 onTracksChanged 重置计时器
+        if (autoCueWatchdogJob?.isActive == true && autoCueWatchdogUrl == url) return
+        autoCueWatchdogJob?.cancel()
+        autoCueWatchdogUrl = url
+        autoCueWatchdogJob = scope.launch {
+            var accumulatedMs = 0L
+            while (true) {
+                delay(AUTO_CUE_WATCHDOG_TICK_MS)
+                if (subtitleSource != com.example.composedtv.viewmodel.SubtitleSource.AUTO ||
+                    currentPlayingUrl != url || embeddedCueSeenForItem || autoLiveFallback
+                ) {
+                    return@launch
+                }
+                val exo = player ?: continue
+                // 只累计真实播放的时间（缓冲/暂停不计），避免起播慢导致误回退
+                if (exo.isPlaying && exo.currentPosition > 0L) {
+                    accumulatedMs += AUTO_CUE_WATCHDOG_TICK_MS
+                }
+                if (accumulatedMs >= AUTO_EMBEDDED_CUE_GRACE_MS) break
+            }
+            if (subtitleSource != com.example.composedtv.viewmodel.SubtitleSource.AUTO ||
+                currentPlayingUrl != url || embeddedCueSeenForItem || autoLiveFallback
+            ) {
+                return@launch
+            }
+            autoCueFallbackLatchedUrl = url
+            autoLiveFallback = true
+            Log.i(TAG, "字幕来源=自动：内置字幕轨已声明但播放满 ${AUTO_EMBEDDED_CUE_GRACE_MS}ms 零字幕输出，回退实时识别")
+            liveSubtitleController.configure(true, asrEngineMode)
+            if (embeddedHintShownFor != url) {
+                embeddedHintShownFor = url
+                showHint("内置字幕无输出，已自动启用实时识别")
+            }
+        }
+    }
 
     /** 当前 ASR 引擎选择，供轨道变化触发 AUTO 回退时下发 */
     private var asrEngineMode: com.example.composedtv.asr.AsrEngineMode =
@@ -690,8 +760,11 @@ class PlayerEngine(private val context: Context) {
      * 只在音视频轨已就绪（媒体已加载）后才判定「无内置字幕」，避免 prepare 前空轨道瞬时误开识别。
      */
     private fun syncAutoLiveFallback(hasTextTrack: Boolean, mediaReady: Boolean) {
+        val latched = autoCueFallbackLatchedUrl != null &&
+            autoCueFallbackLatchedUrl == currentPlayingUrl
         val want = subtitleSource == com.example.composedtv.viewmodel.SubtitleSource.AUTO &&
-            mediaReady && !hasTextTrack
+            mediaReady && (!hasTextTrack || latched)
+        armAutoCueWatchdog(hasTextTrack, mediaReady)
         if (want == autoLiveFallback) return
         autoLiveFallback = want
         Log.d(TAG, "字幕来源=自动：${if (want) "无内置字幕轨，启用实时识别" else "有内置字幕轨，停掉实时识别"}")
@@ -753,6 +826,12 @@ class PlayerEngine(private val context: Context) {
             syncAutoLiveFallback(tracks?.containsType(C.TRACK_TYPE_TEXT) == true, mediaReady)
         } else {
             autoLiveFallback = false
+            autoCueWatchdogJob?.cancel()
+            autoCueWatchdogJob = null
+            autoCueWatchdogUrl = null
+            if (source != com.example.composedtv.viewmodel.SubtitleSource.AUTO) {
+                autoCueFallbackLatchedUrl = null
+            }
         }
         refreshOverlayGate()
     }
@@ -961,6 +1040,16 @@ class PlayerEngine(private val context: Context) {
     private var currentIndex = 0
     /** 当前正在播放的 URL（供原地重载复用） */
     private var currentPlayingUrl: String = ""
+        set(value) {
+            if (field != value) {
+                embeddedCueSeenForItem = false
+                autoCueFallbackLatchedUrl = null
+                autoCueWatchdogJob?.cancel()
+                autoCueWatchdogJob = null
+                autoCueWatchdogUrl = null
+            }
+            field = value
+        }
     /** 当前频道的自定义请求头（UA/Referer），仅在直连源站时携带 */
     private var currentChannelHeaders: Map<String, String> = emptyMap()
     private var consecutiveErrors = 0
