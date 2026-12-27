@@ -516,7 +516,13 @@ class LiveSubtitleController(context: Context) {
      * 避免刚返回的中文因时间窗已过而被 UI 轮询漏掉。若当前显示的仍是这句英文，则同步换成中文。
      */
     private fun onTranslationResult(id: Long, translated: String) {
-        if (!playing) return
+        // 注意：不能用 playing 门控译文回写。重载/竞速瞬停若触发过 onPlaybackStopped()，
+        // 后续 ASR 恢复出字（onAsrText 不依赖 playing）时 playing 可能仍为 false，
+        // 会导致「英文一直换、翻译全成功、译文却永远被 return 吞掉」。这里只看字幕总开关。
+        if (!enabled) {
+            android.util.Log.w("SubtitleTranslator", "译文丢弃（字幕总开关已关）id=$id")
+            return
+        }
         val zhWrapped = wrapLines(translated, maxChars = 28)
         if (zhWrapped.isEmpty()) return
         val zhText = zhWrapped.joinToString("\n")
@@ -551,6 +557,7 @@ class LiveSubtitleController(context: Context) {
                 _ui.update { it.copy(lines = emptyList()) }
             }
         }
+        android.util.Log.i("SubtitleTranslator", "译文已写入 id=$id cueFound=${_ui.value.cues.any { it.id == id && it.translated }}")
     }
 
     /** Vosk 的 partial 常把上一句结尾重复一遍，这里把重复的开头部分剪掉 */
