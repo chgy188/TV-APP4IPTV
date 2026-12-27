@@ -77,19 +77,29 @@ fun BoxScope.LiveSubtitleOverlay(
     if (!ui.enabled) return
 
     val activeCue = if (positionMs > 0L) {
-        ui.cues.lastOrNull { positionMs >= it.startMs && positionMs <= it.endMs }
+        // startMs 允许少量时钟采样偏差，确保刚确认的句子立刻进入 active 窗口
+        ui.cues.lastOrNull { positionMs >= it.startMs - 1_500L && positionMs <= it.endMs }
     } else {
         null
     }
 
-    val liveText = when {
-        // 正在说的话优先，保证「说出来就上屏」
-        ui.partial.isNotBlank() -> ui.partial
-        // 没有进行中的识别结果 → 用时间轴里覆盖当前位置的那一句
-        activeCue != null -> activeCue.text
-        // 没有时钟的降级模式：显示最近一句
-        positionMs <= 0L && ui.lines.isNotEmpty() -> ui.lines.joinToString("\n")
-        else -> ""
+    val liveText = if (ui.translateEnabled) {
+        // 翻译模式：优先显示当前生效的已确认句（先英文原文，译文回来后原地变中文）。
+        // 否则说话不停时 partial 几乎一直非空，会把中文盖在下面直到 cue 过期，永远看不到中文。
+        when {
+            activeCue != null -> activeCue.text
+            ui.partial.isNotBlank() -> ui.partial
+            positionMs <= 0L && ui.lines.isNotEmpty() -> ui.lines.joinToString("\n")
+            else -> ""
+        }
+    } else {
+        when {
+            // 保持英文模式：正在说的话优先，保证「说出来就上屏」
+            ui.partial.isNotBlank() -> ui.partial
+            activeCue != null -> activeCue.text
+            positionMs <= 0L && ui.lines.isNotEmpty() -> ui.lines.joinToString("\n")
+            else -> ""
+        }
     }
 
     val showStatus = liveText.isBlank() && ui.statusText.isNotBlank() &&

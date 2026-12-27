@@ -118,8 +118,12 @@ class LiveSubtitleController(context: Context) {
 
     /** 设置变更时由 PlayerEngine 调用（播放中修改即时生效，无需重启识别引擎） */
     fun configureTranslation(enabled: Boolean) {
+        val changed = wantTranslation != enabled
         wantTranslation = enabled
         translator.configure(enabled && this.enabled)
+        if (changed) {
+            _ui.update { it.copy(translateEnabled = enabled) }
+        }
     }
 
     /** 设置变更时由 PlayerEngine 调用（播放中修改即时生效） */
@@ -452,7 +456,8 @@ class LiveSubtitleController(context: Context) {
                 val start = rawStart.coerceIn(now - SEGMENT_MAX_BACK_MS, now).coerceAtLeast(0L)
                 val cue = SubtitleCue(
                     startMs = start,
-                    endMs = now + CUE_HOLD_MS,
+                    // 翻译模式下给足译文请求与阅读时间，避免译文还没回来窗口就过期
+                    endMs = now + (if (wantTranslation) ZH_CUE_HOLD_MS else CUE_HOLD_MS),
                     text = wrapped.joinToString("\n"),
                     id = cueId
                 )
@@ -524,7 +529,8 @@ class LiveSubtitleController(context: Context) {
                 val old = current.cues[idx]
                 val updated = old.copy(
                     text = zhText,
-                    endMs = maxOf(old.endMs, now + CUE_HOLD_MS)
+                    translated = true,
+                    endMs = maxOf(old.endMs, now + ZH_CUE_HOLD_MS)
                 )
                 current.cues.toMutableList().also { it[idx] = updated }
             } else {
@@ -658,6 +664,8 @@ class LiveSubtitleController(context: Context) {
 
         /** 句子确认后，字幕额外停留多久（时间轴窗口 = 确认时刻 + 该值） */
         private const val CUE_HOLD_MS = 1_500L
+        /** 翻译模式下已确认句/中文句的停留时长：足够覆盖译文延迟与中文阅读时间 */
+        private const val ZH_CUE_HOLD_MS = 4_000L
 
         /** 时间轴最多回看多久的 cue（超出直接丢，避免列表无限增长） */
         private const val CUE_KEEP_MS = 30_000L

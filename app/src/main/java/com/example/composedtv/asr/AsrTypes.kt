@@ -62,7 +62,9 @@ data class SubtitleCue(
     val endMs: Long,
     val text: String,
     /** 句唯一标识：译文异步返回后靠它精确替换对应句，避免误改新句 */
-    val id: Long = 0L
+    val id: Long = 0L,
+    /** 文本是否已被替换为译文 */
+    val translated: Boolean = false
 )
 
 /** 实时字幕 UI 状态（供 Compose 悬浮层 / 设置抽屉读取） */
@@ -86,6 +88,8 @@ data class LiveSubtitleUi(
     val cues: List<SubtitleCue> = emptyList(),
     /** ASR 相对播放位置的滞后（毫秒，诊断用；负数/0 表示未知） */
     val asrLagMs: Long = 0L,
+    /** 翻译模式：开启时优先展示已确认句（译文返回后原地变中文），不被英文 partial 遮挡 */
+    val translateEnabled: Boolean = false,
     /** 状态提示（准备中 / 已启用 / 错误） */
     val statusText: String = "",
     val error: String? = null

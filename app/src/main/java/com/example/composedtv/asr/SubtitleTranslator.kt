@@ -42,14 +42,26 @@ class SubtitleTranslator(
     private var enabled = false
     private var worker: Job? = null
 
+    @Volatile
+    private var lastDisabledLogAt = 0L
+
     fun configure(enabled: Boolean) {
+        val changed = this.enabled != enabled
         this.enabled = enabled
+        if (changed) Log.i("SubtitleTranslator", "翻译受理开关 -> $enabled")
         if (!enabled) drainQueue()
         if (enabled && worker?.isActive != true) startWorker()
     }
 
     fun submit(id: Long, english: String) {
-        if (!enabled) return
+        if (!enabled) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (now - lastDisabledLogAt > 10_000L) {
+                lastDisabledLogAt = now
+                Log.w("SubtitleTranslator", "翻译未受理（enabled=false），跳过 id=$id")
+            }
+            return
+        }
         val text = english.trim()
         if (text.isEmpty()) return
         queue.trySend(Request(id, text, android.os.SystemClock.elapsedRealtime()))
@@ -73,23 +85,34 @@ class SubtitleTranslator(
     private fun startWorker() {
         worker = scope.launch {
             for (req in queue) {
-                if (!enabled) continue
-                val age = android.os.SystemClock.elapsedRealtime() - req.enqueuedAt
-                if (age > MAX_QUEUE_AGE_MS) continue
-                val cached = synchronized(cache) { cache[req.text] }
-                if (cached != null) {
-                    onResult(req.id, cached)
-                    continue
-                }
-                val zh = try {
-                    withTimeout(REQUEST_TIMEOUT_MS) { ApiClient.translateSubtitle(req.text) }
+                try {
+                    if (!enabled) continue
+                    val age = android.os.SystemClock.elapsedRealtime() - req.enqueuedAt
+                    if (age > MAX_QUEUE_AGE_MS) {
+                        Log.w("SubtitleTranslator", "排队过期跳过 id=${req.id} age=${age}ms")
+                        continue
+                    }
+                    val cached = synchronized(cache) { cache[req.text] }
+                    if (cached != null) {
+                        onResult(req.id, cached)
+                        continue
+                    }
+                    val t0 = android.os.SystemClock.elapsedRealtime()
+                    val zh = try {
+                        withTimeout(REQUEST_TIMEOUT_MS) { ApiClient.translateSubtitle(req.text) }
+                    } catch (t: Throwable) {
+                        Log.w("SubtitleTranslator", "翻译失败 id=${req.id}: ${t.javaClass.simpleName} ${t.message}")
+                        null
+                    }
+                    if (!zh.isNullOrBlank()) {
+                        synchronized(cache) { cache[req.text] = zh }
+                        Log.i("SubtitleTranslator", "翻译成功 id=${req.id} 耗时=${android.os.SystemClock.elapsedRealtime() - t0}ms: $zh")
+                        onResult(req.id, zh)
+                    } else {
+                        Log.w("SubtitleTranslator", "翻译返回空 id=${req.id}")
+                    }
                 } catch (t: Throwable) {
-                    Log.d("SubtitleTranslator", "翻译失败 id=${req.id}: ${t.javaClass.simpleName} ${t.message}")
-                    null
-                }
-                if (!zh.isNullOrBlank()) {
-                    synchronized(cache) { cache[req.text] = zh }
-                    onResult(req.id, zh)
+                    Log.w("SubtitleTranslator", "worker 处理异常 id=${req.id}: ${t.message}")
                 }
             }
         }
